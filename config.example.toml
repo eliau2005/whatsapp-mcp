@@ -1,0 +1,75 @@
+# whatsapp-mcp configuration. Every key can also be set via environment
+# variables: WAMCP_<SECTION>__<KEY>, e.g. WAMCP_SERVER__PUBLIC_URL.
+# Environment variables override this file. Secrets accept a *_file variant
+# (e.g. db_key_file) so they can come from Docker/Kubernetes secrets.
+
+[server]
+# Public HTTPS URL of this service (reverse proxy or tunnel). REQUIRED.
+# It is the OAuth issuer, the MCP resource id and the base of media links.
+public_url = "https://wa.example.com"
+listen = "0.0.0.0:8080"
+# Loopback listener used by `whatsapp-mcp pair` / `status` against a running server.
+control_listen = "127.0.0.1:8081"
+# Trust CF-Connecting-IP / X-Real-IP / X-Forwarded-For for client IPs.
+# Enable only if the service is reachable exclusively through your proxy.
+trust_proxy_headers = false
+
+[storage]
+data_dir = "./data"
+# Master encryption secret (>= 32 chars; `whatsapp-mcp gen-key`). Prefer the file form.
+# db_key = "..."
+db_key_file = "./secrets/db_key"
+
+[auth]
+# Argon2id hash from `whatsapp-mcp hash-password`.
+admin_password_hash_file = "./secrets/admin_password_hash"
+# Base32 secret from `whatsapp-mcp totp-setup`.
+totp_secret_file = "./secrets/totp_secret"
+access_token_ttl_secs = 3600
+refresh_token_ttl_secs = 2592000   # 30 days
+admin_session_ttl_secs = 43200     # 12 hours
+
+[whatsapp]
+# Exponential reconnect backoff: initial * multiplier^(n-1), capped, with ±20% jitter.
+reconnect_initial_secs = 2.0
+reconnect_max_secs = 300.0
+reconnect_multiplier = 2.0
+# Do not import chat history when linking (only new messages are stored).
+skip_history_sync = false
+
+[limits]
+send_per_minute = 10
+send_per_hour = 120
+send_per_chat_per_minute = 5
+http_per_minute_per_ip = 240
+auth_attempts_per_ip_per_15min = 10
+auth_attempts_global_per_15min = 50
+max_send_file_bytes = 67108864     # 64 MiB
+
+[policy]
+# Numbers/JIDs that may be messaged even if they never appeared in your history.
+# Anything else that is new requires approval in /admin/approvals.
+allowlist = []                     # e.g. ["+15551234567"]
+approval_ttl_secs = 86400
+# Allow send_file to fetch URLs on private/local networks (SSRF risk).
+allow_private_url_fetch = false
+# Initial state of Claude's access to group chats. Switch at runtime in /admin
+# or with `whatsapp-mcp groups on|off` (the runtime choice wins once made).
+groups_enabled = true
+
+[media]
+max_download_bytes = 104857600     # media larger than this is not auto-downloaded
+download_history_media = true
+download_concurrency = 4
+signed_url_ttl_secs = 300          # validity of download_media links
+max_inline_image_bytes = 3500000   # larger images are returned as links
+
+[webhook]
+# Slack/Discord/ntfy-compatible JSON POST on disconnects, logout, pairing, approvals.
+# url = "https://hooks.slack.com/services/..."
+# secret_file = "./secrets/webhook_secret"   # HMAC-SHA256 -> X-WAMCP-Signature
+disconnect_grace_secs = 60
+
+[logging]
+level = "info,whatsapp_rust=warn,wacore=warn"
+format = "text"                    # or "json"

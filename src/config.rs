@@ -1,0 +1,453 @@
+//! Configuration: built-in defaults, then an optional TOML file, then
+//! `WAMCP_*` environment variables (nested keys separated by `__`, e.g.
+//! `WAMCP_SERVER__PUBLIC_URL`). Every secret can alternatively be read from a
+//! file (`*_file` keys) so Docker/Kubernetes secrets work without env leaks.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use figment::Figment;
+use figment::providers::{Env, Format, Serialized, Toml};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub server: ServerConfig,
+    pub storage: StorageConfig,
+    pub auth: AuthConfig,
+    pub whatsapp: WhatsAppConfig,
+    pub limits: LimitsConfig,
+    pub policy: PolicyConfig,
+    pub media: MediaConfig,
+    pub webhook: WebhookConfig,
+    pub logging: LoggingConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Address the public HTTP listener binds to (put a TLS reverse proxy or tunnel in front).
+    pub listen: SocketAddr,
+    /// Public HTTPS base URL, e.g. `https://wa.example.com`. Required: it is the OAuth
+    /// issuer, the MCP resource identifier and the base of signed media URLs.
+    pub public_url: String,
+    /// Loopback-only control listener used by the `pair` CLI while the server runs.
+    pub control_listen: SocketAddr,
+    /// Honour `X-Forwarded-For` / `X-Real-IP` for client IPs (rate limiting, audit).
+    /// Enable only when the service is reachable exclusively through your proxy.
+    pub trust_proxy_headers: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageConfig {
+    pub data_dir: PathBuf,
+    /// Master encryption secret (>= 32 chars). Prefer `db_key_file`.
+    pub db_key: Option<String>,
+    pub db_key_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthConfig {
+    /// Argon2id PHC hash (generate with `whatsapp-mcp hash-password`).
+    pub admin_password_hash: Option<String>,
+    pub admin_password_hash_file: Option<PathBuf>,
+    /// Base32 TOTP secret (generate with `whatsapp-mcp totp-setup`).
+    pub totp_secret: Option<String>,
+    pub totp_secret_file: Option<PathBuf>,
+    pub access_token_ttl_secs: u64,
+    pub refresh_token_ttl_secs: u64,
+    pub admin_session_ttl_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WhatsAppConfig {
+    /// Initial reconnect delay; doubles (times `reconnect_multiplier`) per failed attempt.
+    pub reconnect_initial_secs: f64,
+    pub reconnect_max_secs: f64,
+    pub reconnect_multiplier: f64,
+    /// Skip the initial history sync after pairing (only new messages are stored).
+    pub skip_history_sync: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitsConfig {
+    pub send_per_minute: u32,
+    pub send_per_hour: u32,
+    pub send_per_chat_per_minute: u32,
+    /// Requests per minute per client IP on the public listener.
+    pub http_per_minute_per_ip: u32,
+    /// Password/TOTP attempts per IP per 15 minutes (login + OAuth authorize).
+    pub auth_attempts_per_ip_per_15min: u32,
+    /// Global cap on password/TOTP attempts per 15 minutes (distributed brute force).
+    pub auth_attempts_global_per_15min: u32,
+    /// Maximum size of a file accepted by `send_file`.
+    pub max_send_file_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PolicyConfig {
+    /// Numbers (E.164, digits) or JIDs that may be messaged without prior history.
+    pub allowlist: Vec<String>,
+    /// How long a send awaiting approval stays valid.
+    pub approval_ttl_secs: u64,
+    /// Allow `send_file` to fetch from private/loopback addresses (SSRF risk; off).
+    pub allow_private_url_fetch: bool,
+    /// Initial state of Claude's access to group chats. Can be switched at runtime
+    /// from the admin dashboard or `whatsapp-mcp groups on|off` (that choice is
+    /// persisted and overrides this value).
+    pub groups_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MediaConfig {
+    /// Media larger than this is not auto-downloaded on arrival.
+    pub max_download_bytes: u64,
+    /// Also download media referenced by history sync (older media may have expired).
+    pub download_history_media: bool,
+    /// Concurrent media downloads.
+    pub download_concurrency: usize,
+    /// Validity of signed media URLs returned by `download_media`.
+    pub signed_url_ttl_secs: u64,
+    /// Images up to this size are returned inline as image content.
+    pub max_inline_image_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// Notification endpoint (Slack/Discord/ntfy-compatible JSON body). Empty = disabled.
+    pub url: Option<String>,
+    pub url_file: Option<PathBuf>,
+    /// HMAC-SHA256 secret for the `X-WAMCP-Signature` header.
+    pub secret: Option<String>,
+    pub secret_file: Option<PathBuf>,
+    /// Only report a disconnect if it lasts longer than this.
+    pub disconnect_grace_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoggingConfig {
+    /// `tracing` env-filter directive, e.g. `info` or `info,whatsapp_rust=warn`.
+    pub level: String,
+    /// `text` or `json`.
+    pub format: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listen: "0.0.0.0:8080".parse().expect("static addr"),
+            public_url: String::new(),
+            control_listen: "127.0.0.1:8081".parse().expect("static addr"),
+            trust_proxy_headers: false,
+        }
+    }
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::from("./data"),
+            db_key: None,
+            db_key_file: None,
+        }
+    }
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            admin_password_hash: None,
+            admin_password_hash_file: None,
+            totp_secret: None,
+            totp_secret_file: None,
+            access_token_ttl_secs: 3600,
+            refresh_token_ttl_secs: 30 * 24 * 3600,
+            admin_session_ttl_secs: 12 * 3600,
+        }
+    }
+}
+
+impl Default for WhatsAppConfig {
+    fn default() -> Self {
+        Self {
+            reconnect_initial_secs: 2.0,
+            reconnect_max_secs: 300.0,
+            reconnect_multiplier: 2.0,
+            skip_history_sync: false,
+        }
+    }
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            send_per_minute: 10,
+            send_per_hour: 120,
+            send_per_chat_per_minute: 5,
+            http_per_minute_per_ip: 240,
+            auth_attempts_per_ip_per_15min: 10,
+            auth_attempts_global_per_15min: 50,
+            max_send_file_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self {
+            allowlist: Vec::new(),
+            approval_ttl_secs: 24 * 3600,
+            allow_private_url_fetch: false,
+            groups_enabled: true,
+        }
+    }
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            max_download_bytes: 100 * 1024 * 1024,
+            download_history_media: true,
+            download_concurrency: 4,
+            signed_url_ttl_secs: 300,
+            max_inline_image_bytes: 3_500_000,
+        }
+    }
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            url: None,
+            url_file: None,
+            secret: None,
+            secret_file: None,
+            disconnect_grace_secs: 60,
+        }
+    }
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: "info,whatsapp_rust=warn,wacore=warn".into(),
+            format: "text".into(),
+        }
+    }
+}
+
+/// Secrets resolved from inline values or files, validated once at startup.
+pub struct Secrets {
+    pub db_key: Zeroizing<String>,
+    pub admin_password_hash: Option<String>,
+    pub totp_secret: Option<Zeroizing<String>>,
+    pub webhook_url: Option<String>,
+    pub webhook_secret: Option<Zeroizing<String>>,
+}
+
+impl Config {
+    /// Load configuration. `path` defaults to `$WAMCP_CONFIG`, then `./config.toml`
+    /// or `/etc/whatsapp-mcp/config.toml` if present.
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let mut figment = Figment::from(Serialized::defaults(Config::default()));
+        let path = path
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var_os("WAMCP_CONFIG").map(PathBuf::from))
+            .or_else(|| {
+                ["config.toml", "/etc/whatsapp-mcp/config.toml"]
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .find(|p| p.exists())
+            });
+        if let Some(path) = &path {
+            if !path.exists() {
+                bail!("config file {} does not exist", path.display());
+            }
+            figment = figment.merge(Toml::file(path));
+        }
+        figment = figment.merge(
+            Env::prefixed("WAMCP_")
+                .ignore(&["CONFIG", "BACKUP_PASSPHRASE"])
+                .split("__")
+                .map(|k| k.as_str().to_ascii_lowercase().into()),
+        );
+        let mut config: Config = figment.extract().context("invalid configuration")?;
+        config.normalize();
+        Ok(config)
+    }
+
+    fn normalize(&mut self) {
+        while self.server.public_url.ends_with('/') {
+            self.server.public_url.pop();
+        }
+    }
+
+    /// Checks needed by `serve` (other commands only need storage settings).
+    pub fn validate_for_serve(&self) -> Result<()> {
+        let url = url::Url::parse(&self.server.public_url).with_context(|| {
+            "server.public_url (WAMCP_SERVER__PUBLIC_URL) must be set to the public HTTPS URL"
+        })?;
+        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if url.scheme() != "https" && !local {
+            bail!("server.public_url must use https (got {})", self.server.public_url);
+        }
+        if url.path() != "/" || url.query().is_some() {
+            bail!("server.public_url must be a bare origin without path or query");
+        }
+        if !self.server.control_listen.ip().is_loopback() {
+            bail!("server.control_listen must be a loopback address");
+        }
+        if self.whatsapp.reconnect_initial_secs <= 0.0
+            || self.whatsapp.reconnect_max_secs < self.whatsapp.reconnect_initial_secs
+            || self.whatsapp.reconnect_multiplier < 1.0
+        {
+            bail!("invalid whatsapp reconnect backoff settings");
+        }
+        if self.limits.send_per_minute == 0
+            || self.limits.send_per_hour == 0
+            || self.limits.send_per_chat_per_minute == 0
+            || self.limits.http_per_minute_per_ip == 0
+            || self.limits.auth_attempts_per_ip_per_15min == 0
+            || self.limits.auth_attempts_global_per_15min == 0
+        {
+            bail!("rate limits must be greater than zero");
+        }
+        if self.media.download_concurrency == 0 {
+            bail!("media.download_concurrency must be greater than zero");
+        }
+        Ok(())
+    }
+
+    pub fn public_host(&self) -> Option<String> {
+        url::Url::parse(&self.server.public_url).ok().and_then(|u| {
+            u.host_str().map(|h| match u.port() {
+                Some(p) => format!("{h}:{p}"),
+                None => h.to_string(),
+            })
+        })
+    }
+
+    pub fn secrets(&self) -> Result<Secrets> {
+        let db_key = read_secret(
+            "storage.db_key",
+            self.storage.db_key.as_deref(),
+            self.storage.db_key_file.as_deref(),
+        )?
+        .context(
+            "no database key: set WAMCP_STORAGE__DB_KEY or WAMCP_STORAGE__DB_KEY_FILE \
+             (generate one with `whatsapp-mcp gen-key`)",
+        )?;
+        if db_key.chars().count() < 32 {
+            bail!("the database key must be at least 32 characters");
+        }
+        let admin_password_hash = read_secret(
+            "auth.admin_password_hash",
+            self.auth.admin_password_hash.as_deref(),
+            self.auth.admin_password_hash_file.as_deref(),
+        )?
+        .map(|s| s.to_string());
+        let totp_secret = read_secret(
+            "auth.totp_secret",
+            self.auth.totp_secret.as_deref(),
+            self.auth.totp_secret_file.as_deref(),
+        )?;
+        let webhook_url = read_secret(
+            "webhook.url",
+            self.webhook.url.as_deref(),
+            self.webhook.url_file.as_deref(),
+        )?
+        .map(|s| s.to_string());
+        let webhook_secret = read_secret(
+            "webhook.secret",
+            self.webhook.secret.as_deref(),
+            self.webhook.secret_file.as_deref(),
+        )?;
+        Ok(Secrets {
+            db_key,
+            admin_password_hash,
+            totp_secret,
+            webhook_url,
+            webhook_secret,
+        })
+    }
+}
+
+fn read_secret(
+    name: &str,
+    inline: Option<&str>,
+    file: Option<&Path>,
+) -> Result<Option<Zeroizing<String>>> {
+    match (inline.filter(|s| !s.trim().is_empty()), file) {
+        (Some(_), Some(_)) => bail!("set either {name} or {name}_file, not both"),
+        (Some(v), None) => Ok(Some(Zeroizing::new(v.trim().to_string()))),
+        (None, Some(path)) => {
+            let raw = Zeroizing::new(
+                std::fs::read_to_string(path)
+                    .with_context(|| format!("reading {name}_file {}", path.display()))?,
+            );
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("{name}_file {} is empty", path.display());
+            }
+            Ok(Some(Zeroizing::new(trimmed.to_string())))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_sane() {
+        let c = Config::default();
+        assert_eq!(c.server.listen.port(), 8080);
+        assert!(c.server.control_listen.ip().is_loopback());
+        assert!(c.validate_for_serve().is_err(), "public_url is required");
+    }
+
+    #[test]
+    fn validate_public_url() {
+        let mut c = Config::default();
+        c.server.public_url = "http://wa.example.com".into();
+        assert!(c.validate_for_serve().is_err());
+        c.server.public_url = "https://wa.example.com/path".into();
+        assert!(c.validate_for_serve().is_err());
+        c.server.public_url = "https://wa.example.com".into();
+        c.validate_for_serve().unwrap();
+        assert_eq!(c.public_host().as_deref(), Some("wa.example.com"));
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let c: Config = Figment::from(Serialized::defaults(Config::default()))
+            .merge(Toml::string(include_str!("../config.example.toml")))
+            .extract()
+            .unwrap();
+        assert_eq!(c.server.public_url, "https://wa.example.com");
+        assert!(c.policy.groups_enabled);
+        c.validate_for_serve().unwrap();
+    }
+
+    #[test]
+    fn secret_file_and_inline_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("k");
+        std::fs::write(&f, "  abc\n").unwrap();
+        assert_eq!(read_secret("x", None, Some(&f)).unwrap().unwrap().as_str(), "abc");
+        assert!(read_secret("x", Some("v"), Some(&f)).is_err());
+        assert!(read_secret("x", Some("  "), None).unwrap().is_none());
+    }
+}

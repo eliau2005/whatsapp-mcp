@@ -1,0 +1,7 @@
+target/
+data/
+secrets/
+backups/
+.git/
+*.wamcp
+config.toml

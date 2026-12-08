@@ -1,0 +1,55 @@
+# Quick start:
+#   1. ./scripts/init-secrets.sh            (creates ./secrets/*)
+#   2. set WAMCP_SERVER__PUBLIC_URL below to your public HTTPS URL
+#   3. docker compose up -d                 (add `--profile tunnel` for Cloudflare Tunnel)
+#   4. open https://<your-host>/admin and link WhatsApp, or:
+#      docker compose exec whatsapp-mcp whatsapp-mcp pair
+services:
+  whatsapp-mcp:
+    build: .
+    image: whatsapp-mcp:latest
+    restart: unless-stopped
+    environment:
+      WAMCP_SERVER__PUBLIC_URL: https://wa.example.com
+      # Only reachable through the proxy/tunnel below, so its headers can be trusted.
+      WAMCP_SERVER__TRUST_PROXY_HEADERS: "true"
+      WAMCP_STORAGE__DB_KEY_FILE: /run/secrets/db_key
+      WAMCP_AUTH__ADMIN_PASSWORD_HASH_FILE: /run/secrets/admin_password_hash
+      WAMCP_AUTH__TOTP_SECRET_FILE: /run/secrets/totp_secret
+      # Optional notifications (disconnects, re-pairing, approvals):
+      # WAMCP_WEBHOOK__URL: https://hooks.slack.com/services/...
+      # WAMCP_WEBHOOK__SECRET_FILE: /run/secrets/webhook_secret
+      # Group chats on/off by default (switchable at runtime in /admin):
+      # WAMCP_POLICY__GROUPS_ENABLED: "false"
+    secrets: [db_key, admin_password_hash, totp_secret]
+    volumes:
+      - wamcp-data:/data
+    ports:
+      # Bound to localhost: expose it publicly only through your reverse proxy or tunnel.
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # Optional: Cloudflare Tunnel (no open ports needed). Create a tunnel in the
+  # Cloudflare dashboard with a public hostname pointing at http://whatsapp-mcp:8080
+  # and put its token in .env as CLOUDFLARE_TUNNEL_TOKEN.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: [tunnel]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on: [whatsapp-mcp]
+
+secrets:
+  db_key:
+    file: ./secrets/db_key
+  admin_password_hash:
+    file: ./secrets/admin_password_hash
+  totp_secret:
+    file: ./secrets/totp_secret
+
+volumes:
+  wamcp-data:

@@ -1,0 +1,71 @@
+[package]
+name = "whatsapp-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Self-hosted WhatsApp MCP server (single linked device) for Claude, with OAuth 2.1, SQLCipher storage and FTS5 search"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "whatsapp-mcp"
+path = "src/main.rs"
+
+[dependencies]
+# WhatsApp: no default features so its bundled plain SQLite does not get linked;
+# SQLCipher comes from rusqlite's libsqlite3-sys feature below (shared by diesel).
+whatsapp-rust = { version = "0.8", default-features = false, features = [
+    "sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native",
+] }
+diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache"] }
+
+rmcp = { version = "3.12", features = ["server", "macros", "transport-streamable-http-server"] }
+axum = { version = "0.8", features = ["form", "json", "query"] }
+tower = "0.5"
+tower-http = { version = "0.7", features = ["trace", "limit"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+futures = "0.3"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+figment = { version = "0.10", features = ["toml", "env"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+governor = "0.10"
+argon2 = { version = "0.6", features = ["password-hash"] }
+totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }
+chacha20poly1305 = "0.11"
+hkdf = "0.13"
+hmac = "0.13"
+sha2 = "0.11"
+subtle = "2.6"
+zeroize = "1.9"
+rand = "0.10"
+base64 = "0.23"
+hex = "0.4"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+url = "2.5"
+mime_guess = "2"
+infer = "0.22"
+qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
+rpassword = "7"
+tar = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

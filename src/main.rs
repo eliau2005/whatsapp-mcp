@@ -1,0 +1,653 @@
+//! whatsapp-mcp: a self-hosted WhatsApp MCP server for Claude.
+
+mod admin;
+mod app;
+mod backup;
+mod config;
+mod control;
+mod crypto;
+mod db;
+mod ident;
+mod mcp;
+mod media;
+mod oauth;
+mod policy;
+mod ratelimit;
+mod untrusted;
+mod wa;
+mod web;
+mod webhook;
+
+#[cfg(test)]
+mod http_tests;
+
+use std::io::{IsTerminal, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use tokio_util::sync::CancellationToken;
+
+use crate::app::{AdminCredentials, App};
+use crate::config::Config;
+use crate::crypto::Keys;
+use crate::db::Db;
+
+#[derive(Parser)]
+#[command(name = "whatsapp-mcp", version, about = "Self-hosted WhatsApp MCP server for Claude")]
+struct Cli {
+    /// Path to the TOML config file (default: $WAMCP_CONFIG, ./config.toml, /etc/whatsapp-mcp/config.toml).
+    #[arg(long, short, global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the server (default).
+    Serve,
+    /// Link WhatsApp via QR code (default) or pairing code. Works with the server
+    /// running (talks to it over the loopback control API) or stopped.
+    Pair {
+        /// Phone number (with country code) to request an 8-character pairing code instead of a QR code.
+        #[arg(long)]
+        phone: Option<String>,
+    },
+    /// Show the WhatsApp connection status of the running server.
+    Status,
+    /// Switch Claude's access to group chats on or off, or show it.
+    Groups {
+        #[arg(value_parser = ["on", "off", "status"])]
+        state: String,
+    },
+    /// Manage numbers that may be messaged without prior history.
+    Allowlist {
+        #[command(subcommand)]
+        action: AllowlistCmd,
+    },
+    /// Encrypted backups.
+    Backup {
+        #[command(subcommand)]
+        action: BackupCmd,
+    },
+    /// Hash an admin password for `auth.admin_password_hash` (reads stdin or prompts).
+    HashPassword,
+    /// Generate a TOTP secret for `auth.totp_secret` and show it as a QR code.
+    TotpSetup {
+        #[arg(long, default_value = "admin")]
+        account: String,
+    },
+    /// Generate a random master database key.
+    GenKey,
+    /// Exit 0 if the local server reports healthy (for container health checks).
+    Healthcheck {
+        /// Also require an active WhatsApp connection.
+        #[arg(long)]
+        require_connected: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AllowlistCmd {
+    Add {
+        number: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Remove {
+        number: String,
+    },
+    List,
+}
+
+#[derive(Subcommand)]
+enum BackupCmd {
+    /// Write an encrypted backup (safe while the server runs).
+    Create {
+        /// Output file (default: <data_dir>/backups/whatsapp-mcp-<timestamp>.wamcp).
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        /// Encrypt with a passphrase (prompted, or from $WAMCP_BACKUP_PASSPHRASE) instead of the database key.
+        #[arg(long)]
+        passphrase: bool,
+    },
+    /// Restore a backup into the data directory (stop the server first).
+    Restore {
+        input: PathBuf,
+        /// Replace existing data (moved aside to <data_dir>/pre-restore-*).
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let command = cli.command.unwrap_or(Command::Serve);
+    match command {
+        Command::HashPassword => return hash_password(),
+        Command::TotpSetup { account } => return totp_setup(&account),
+        Command::GenKey => {
+            println!("{}", crypto::generate_master_key());
+            return Ok(());
+        }
+        _ => {}
+    }
+    let config = Config::load(cli.config.as_deref())?;
+    init_tracing(&config);
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    rt.block_on(async move {
+        match command {
+            Command::Serve => serve(config).await,
+            Command::Pair { phone } => pair(config, phone).await,
+            Command::Status => status(config).await,
+            Command::Groups { state } => groups(config, &state),
+            Command::Allowlist { action } => allowlist(config, action),
+            Command::Backup { action } => backup_cmd(config, action),
+            Command::Healthcheck { require_connected } => healthcheck(config, require_connected).await,
+            Command::HashPassword | Command::TotpSetup { .. } | Command::GenKey => unreachable!(),
+        }
+    })
+}
+
+fn init_tracing(config: &Config) {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_env("RUST_LOG").unwrap_or_else(|_| EnvFilter::new(&config.logging.level));
+    let builder = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr);
+    if config.logging.format == "json" {
+        builder.json().init();
+    } else {
+        builder.init();
+    }
+}
+
+fn data_dir(config: &Config) -> Result<PathBuf> {
+    let dir = config.storage.data_dir.clone();
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating data dir {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+/// Exclusive lock on the data directory: one process owns the WhatsApp session.
+fn try_lock(dir: &Path) -> Result<Option<std::fs::File>> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn open_db(config: &Config, keys: &Keys) -> Result<Db> {
+    let dir = data_dir(config)?;
+    Db::open(&dir.join(backup::MESSAGES_DB), &keys.messages_db)
+}
+
+fn totp_from_secret(secret: totp_rs::Secret, account: &str) -> Result<totp_rs::Totp> {
+    totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(1)
+        .with_step_duration(30)
+        .with_secret(secret)
+        .with_issuer(Some("WhatsApp MCP"))
+        .with_account_name(account)
+        .build()
+        .map_err(|e| anyhow::anyhow!("invalid TOTP secret: {e:?}"))
+}
+
+fn build_totp(secret_b32: &str) -> Result<totp_rs::Totp> {
+    let secret = totp_rs::Secret::try_from_base32(secret_b32.replace(' ', "").to_uppercase())
+        .map_err(|e| anyhow::anyhow!("auth.totp_secret is not valid base32: {e:?}"))?;
+    totp_from_secret(secret, "admin")
+}
+
+async fn serve(config: Config) -> Result<()> {
+    config.validate_for_serve()?;
+    let secrets = config.secrets()?;
+    let dir = data_dir(&config)?;
+    let _lock = try_lock(&dir)?.context(
+        "another whatsapp-mcp process is using this data directory (only one instance may own the WhatsApp session)",
+    )?;
+    let keys = Keys::derive(&secrets.db_key);
+    let config = Arc::new(config);
+
+    let db = Db::open(&dir.join(backup::MESSAGES_DB), &keys.messages_db)?;
+    let session_db = wa::open_session_db(&dir.join(backup::SESSION_DB), &keys.session_db).await?;
+    let media = Arc::new(media::MediaStore::new(
+        &dir,
+        keys.media.clone(),
+        keys.url_signing.clone(),
+        config.server.public_url.clone(),
+    )?);
+    let webhook = webhook::Webhook::new(
+        secrets.webhook_url.clone(),
+        secrets.webhook_secret.clone(),
+        config.server.public_url.clone(),
+    );
+    let admin = AdminCredentials {
+        password_hash: secrets.admin_password_hash.clone(),
+        totp: secrets.totp_secret.as_deref().map(|s| build_totp(s)).transpose()?,
+    };
+    if let Some(h) = &admin.password_hash {
+        argon2::PasswordHash::new(h).map_err(|e| anyhow::anyhow!("auth.admin_password_hash is not a valid PHC hash: {e}"))?;
+    }
+    if !admin.configured() {
+        tracing::warn!(
+            "admin password and/or TOTP secret not configured: the dashboard and OAuth consent are disabled \
+             (run `whatsapp-mcp hash-password` and `whatsapp-mcp totp-setup`)"
+        );
+    }
+
+    let shutdown = CancellationToken::new();
+    let (wa, supervisor) = wa::Wa::start(
+        config.clone(),
+        db.clone(),
+        media.clone(),
+        webhook.clone(),
+        session_db,
+        shutdown.clone(),
+    )
+    .await?;
+    let policy = Arc::new(policy::Policy::new(config.clone(), db.clone(), wa.clone(), media.clone(), webhook.clone()));
+    let (http_limiter, auth_ip_limiter, auth_global_limiter) = App::limiters(&config);
+    let app = Arc::new(App {
+        cfg: config.clone(),
+        db,
+        wa,
+        media,
+        policy,
+        keys,
+        admin,
+        http_limiter,
+        auth_ip_limiter,
+        auth_global_limiter,
+        started_at: db::now(),
+    });
+
+    // Periodic limiter cleanup.
+    {
+        let app = app.clone();
+        let token = shutdown.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(600));
+            loop {
+                tokio::select! { _ = t.tick() => {}, _ = token.cancelled() => return }
+                app.http_limiter.cleanup();
+                app.auth_ip_limiter.cleanup();
+            }
+        });
+    }
+
+    let control_token = control::write_token(&dir)?;
+    let control_listener = tokio::net::TcpListener::bind(config.server.control_listen)
+        .await
+        .with_context(|| format!("binding control listener {}", config.server.control_listen))?;
+    let control_router = control::router(app.clone(), control_token);
+    let ct = shutdown.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(control_listener, control_router)
+            .with_graceful_shutdown(async move { ct.cancelled().await })
+            .await;
+    });
+
+    let listener = tokio::net::TcpListener::bind(config.server.listen)
+        .await
+        .with_context(|| format!("binding {}", config.server.listen))?;
+    tracing::info!(
+        listen = %config.server.listen,
+        public_url = %config.server.public_url,
+        "whatsapp-mcp {} ready; MCP endpoint {}/mcp, dashboard {}/admin",
+        env!("CARGO_PKG_VERSION"),
+        config.server.public_url,
+        config.server.public_url
+    );
+    let router = web::router(app.clone(), shutdown.clone());
+    let sd = shutdown.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("shutdown requested");
+        sd.cancel();
+    });
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown({
+            let s = shutdown.clone();
+            async move { s.cancelled().await }
+        })
+        .await?;
+    shutdown.cancel();
+    if tokio::time::timeout(Duration::from_secs(20), supervisor).await.is_err() {
+        tracing::warn!("WhatsApp client did not stop within 20s");
+    }
+    let _ = std::fs::remove_file(control::token_path(&dir));
+    tracing::info!("bye");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+fn print_qr(code: &str) {
+    use qrcode::render::unicode::Dense1x2;
+    if let Ok(qr) = qrcode::QrCode::new(code.as_bytes()) {
+        let s = qr
+            .render::<Dense1x2>()
+            .dark_color(Dense1x2::Light)
+            .light_color(Dense1x2::Dark)
+            .quiet_zone(true)
+            .build();
+        println!("\n{s}\n");
+    }
+}
+
+/// Follow pairing progress and print QR codes / pairing codes until linked.
+async fn follow_pairing<F, Fut>(mut get_status: F, deadline: Duration) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<wa::WaStatus>>,
+{
+    let start = tokio::time::Instant::now();
+    let mut last_qr = None;
+    let mut last_code = None;
+    let mut last_err = None;
+    loop {
+        let s = get_status().await?;
+        if s.state == wa::ConnState::Connected || (s.state == wa::ConnState::Connecting && s.phone.is_some() && last_qr.is_some()) {
+            println!("✅ Linked as +{}.", s.phone.unwrap_or_default());
+            return Ok(());
+        }
+        if s.qr.is_some() && s.qr != last_qr {
+            println!("Scan with WhatsApp → Settings → Linked devices → Link a device:");
+            print_qr(s.qr.as_deref().unwrap_or_default());
+            last_qr = s.qr.clone();
+        }
+        if s.pair_code.is_some() && s.pair_code != last_code {
+            let c = s.pair_code.clone().unwrap_or_default();
+            let pretty = if c.len() == 8 { format!("{}-{}", &c[..4], &c[4..]) } else { c };
+            println!("Pairing code: {pretty}\nOn your phone: Linked devices → Link a device → Link with phone number instead.");
+            last_code = s.pair_code.clone();
+        }
+        if s.last_error.is_some() && s.last_error != last_err {
+            eprintln!("⚠ {}", s.last_error.clone().unwrap_or_default());
+            last_err = s.last_error.clone();
+        }
+        if matches!(s.state, wa::ConnState::NeedsPairing) && last_qr.is_some() {
+            bail!("pairing timed out; run the command again");
+        }
+        if start.elapsed() > deadline {
+            bail!("pairing did not complete in time");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn pair(config: Config, phone: Option<String>) -> Result<()> {
+    let dir = data_dir(&config)?;
+    let lock = try_lock(&dir)?;
+    if lock.is_none() {
+        // Server is running: drive it over the control API.
+        let client = control::ControlClient::new(config.server.control_listen, &dir)?;
+        match &phone {
+            Some(p) => {
+                client.pair_code(p).await?;
+            }
+            None => client.pair_qr().await?,
+        }
+        return follow_pairing(|| client.status(), Duration::from_secs(600)).await;
+    }
+    // Standalone: run the WhatsApp client just for pairing + initial sync.
+    let secrets = config.secrets()?;
+    let keys = Keys::derive(&secrets.db_key);
+    let mut config = config;
+    if config.server.public_url.is_empty() {
+        config.server.public_url = "http://localhost".into();
+    }
+    let config = Arc::new(config);
+    let db = Db::open(&dir.join(backup::MESSAGES_DB), &keys.messages_db)?;
+    let session_db = wa::open_session_db(&dir.join(backup::SESSION_DB), &keys.session_db).await?;
+    let media = Arc::new(media::MediaStore::new(&dir, keys.media.clone(), keys.url_signing.clone(), config.server.public_url.clone())?);
+    let shutdown = CancellationToken::new();
+    let (wa, supervisor) = wa::Wa::start(config, db.clone(), media, webhook::Webhook::disabled(), session_db, shutdown.clone()).await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if wa.status().phone.is_some() {
+        println!("WhatsApp is already linked (+{}). Unlink it from the dashboard first to pair again.", wa.status().phone.unwrap_or_default());
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(15), supervisor).await;
+        return Ok(());
+    }
+    match &phone {
+        Some(p) => {
+            wa.start_code_pairing(p).await?;
+        }
+        None => wa.start_qr_pairing().await?,
+    }
+    let w = wa.clone();
+    let result = follow_pairing(|| { let s = w.status(); async move { Ok(s) } }, Duration::from_secs(600)).await;
+    if result.is_ok() {
+        // WhatsApp sends the chat history only once, right after linking: wait for it.
+        println!("Receiving initial history (keep this running; it stops when the sync goes quiet)…");
+        let mut last = 0i64;
+        let mut quiet = 0;
+        for _ in 0..600 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let n = db.call(|c| Ok(db::stats(c)?.messages)).await.unwrap_or(0);
+            if n == last {
+                quiet += 1;
+            } else {
+                quiet = 0;
+                last = n;
+                print!("\r{n} messages stored");
+                let _ = std::io::stdout().flush();
+            }
+            if quiet >= 20 {
+                break;
+            }
+        }
+        println!("\nDone. Start the server now.");
+    }
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(20), supervisor).await;
+    result
+}
+
+async fn status(config: Config) -> Result<()> {
+    let dir = data_dir(&config)?;
+    if try_lock(&dir)?.is_some() {
+        println!("The server is not running.");
+        return Ok(());
+    }
+    let client = control::ControlClient::new(config.server.control_listen, &dir)?;
+    let s = client.status().await?;
+    println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+        "state": s.state,
+        "phone": s.phone.map(|p| format!("+{p}")),
+        "last_connected_at": s.last_connected_at,
+        "last_disconnected_at": s.last_disconnected_at,
+        "last_error": s.last_error,
+    }))?);
+    Ok(())
+}
+
+fn groups(config: Config, state: &str) -> Result<()> {
+    let secrets = config.secrets()?;
+    let keys = Keys::derive(&secrets.db_key);
+    let db = open_db(&config, &keys)?;
+    db.with(|c| {
+        if state != "status" {
+            policy::set_groups_enabled_sync(c, state == "on", "cli")?;
+        }
+        let on = policy::groups_enabled_sync(c, &config)?;
+        println!("Group chat access: {}", if on { "ON" } else { "OFF" });
+        Ok(())
+    })
+}
+
+fn allowlist(config: Config, action: AllowlistCmd) -> Result<()> {
+    let secrets = config.secrets()?;
+    let keys = Keys::derive(&secrets.db_key);
+    let db = open_db(&config, &keys)?;
+    db.with(|c| {
+        match action {
+            AllowlistCmd::Add { number, note } => {
+                let jid = ident::normalize_recipient(&number)?;
+                db::allowlist_add(c, &jid, note.as_deref(), "cli")?;
+                db::audit(c, "cli", "allowlist_add", Some(&jid), None, "ok", &serde_json::json!({}))?;
+                println!("Added {jid}");
+            }
+            AllowlistCmd::Remove { number } => {
+                let jid = ident::normalize_recipient(&number)?;
+                if db::allowlist_remove(c, &jid)? {
+                    db::audit(c, "cli", "allowlist_remove", Some(&jid), None, "ok", &serde_json::json!({}))?;
+                    println!("Removed {jid}");
+                } else {
+                    println!("{jid} was not on the allowlist");
+                }
+            }
+            AllowlistCmd::List => {
+                for e in db::allowlist_list(c)? {
+                    println!("{}\t{}", e.jid, e.note.unwrap_or_default());
+                }
+                for e in &config.policy.allowlist {
+                    println!("{e}\t(config file)");
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn read_passphrase(confirm: bool) -> Result<String> {
+    if let Ok(p) = std::env::var("WAMCP_BACKUP_PASSPHRASE")
+        && !p.is_empty()
+    {
+        return Ok(p);
+    }
+    let p = rpassword::prompt_password("Backup passphrase: ")?;
+    if p.chars().count() < 12 {
+        bail!("use a passphrase of at least 12 characters");
+    }
+    if confirm && rpassword::prompt_password("Repeat passphrase: ")? != p {
+        bail!("passphrases do not match");
+    }
+    Ok(p)
+}
+
+fn backup_cmd(config: Config, action: BackupCmd) -> Result<()> {
+    let secrets = config.secrets()?;
+    let keys = Keys::derive(&secrets.db_key);
+    let dir = data_dir(&config)?;
+    match action {
+        BackupCmd::Create { output, passphrase } => {
+            if !dir.join(backup::MESSAGES_DB).exists() {
+                bail!("no database found in {}", dir.display());
+            }
+            let output = match output {
+                Some(o) => o,
+                None => {
+                    let b = dir.join("backups");
+                    std::fs::create_dir_all(&b)?;
+                    b.join(format!("whatsapp-mcp-{}.wamcp", chrono::Utc::now().format("%Y%m%dT%H%M%SZ")))
+                }
+            };
+            let pass = passphrase.then(|| read_passphrase(true)).transpose()?;
+            let n = backup::create(&dir, &keys, &output, pass.as_deref())?;
+            println!("Backup written to {} ({n} media files).", output.display());
+            if pass.is_none() {
+                println!("It is encrypted with a key derived from your database key: keep that key safe, you need it to restore.");
+            }
+        }
+        BackupCmd::Restore { input, force } => {
+            let _lock = try_lock(&dir)?.context("stop the server before restoring")?;
+            let pass = if backup::needs_passphrase(&input)? { Some(read_passphrase(false)?) } else { None };
+            let moved = backup::restore(&dir, &keys, &input, pass.as_deref(), force)?;
+            println!("Restored into {}.", dir.display());
+            if !moved.as_os_str().is_empty() {
+                println!("Previous data moved to {}.", moved.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hash_password() -> Result<()> {
+    use argon2::password_hash::PasswordHasher;
+    let stdin = std::io::stdin();
+    let password = if stdin.is_terminal() {
+        let p = rpassword::prompt_password("Admin password: ")?;
+        if rpassword::prompt_password("Repeat password: ")? != p {
+            bail!("passwords do not match");
+        }
+        p
+    } else {
+        let mut s = String::new();
+        stdin.read_line(&mut s)?;
+        s.trim_end_matches(['\r', '\n']).to_string()
+    };
+    if password.chars().count() < 12 {
+        bail!("use a password of at least 12 characters");
+    }
+    let hash = argon2::Argon2::default()
+        .hash_password(password.as_bytes())
+        .map_err(|e| anyhow::anyhow!("hashing failed: {e}"))?;
+    println!("{hash}");
+    Ok(())
+}
+
+fn totp_setup(account: &str) -> Result<()> {
+    let secret = totp_rs::Secret::generate();
+    let b32 = secret.to_base32();
+    let totp = totp_from_secret(secret, account)?;
+    let url = totp.to_url().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    println!("Add this to your authenticator app (scan the QR code or enter the secret):");
+    print_qr(&url);
+    println!("Secret: {b32}\notpauth URL: {url}\n");
+    println!("Then configure it as auth.totp_secret (or WAMCP_AUTH__TOTP_SECRET / a *_file secret).");
+    Ok(())
+}
+
+async fn healthcheck(config: Config, require_connected: bool) -> Result<()> {
+    let mut addr = config.server.listen;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() { [127, 0, 0, 1].into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
+    }
+    let url = format!(
+        "http://{addr}/health{}",
+        if require_connected { "?require_connected=1" } else { "" }
+    );
+    let resp = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()?
+        .get(&url)
+        .send()
+        .await
+        .context("server not reachable")?;
+    let ok = resp.status().is_success();
+    println!("{}", resp.text().await.unwrap_or_default());
+    if !ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
