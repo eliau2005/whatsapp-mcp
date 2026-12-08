@@ -383,10 +383,12 @@ pub struct PurgeReport {
     pub media_files: usize,
     pub pending_sends: usize,
     pub staged_sends: usize,
+    pub scheduled: usize,
 }
 
 /// Delete everything stored for `jid` (all identities): messages (and their
-/// FTS rows), chat summary, contact, group access, parked and staged sends.
+/// FTS rows, reactions, edit history, deferred edits), chat summary, contact,
+/// group access, labels, read state; parked, staged and scheduled sends.
 /// Files go to `media_trash` for [`sweep_trash`].
 pub fn purge_chat_data(conn: &Connection, jid: &str) -> Result<PurgeReport> {
     let ids = identities(conn, jid)?;
@@ -417,6 +419,15 @@ pub fn purge_chat_data(conn: &Connection, jid: &str) -> Result<PurgeReport> {
             conn.execute("DELETE FROM contacts WHERE jid = ?1", params![j])?
         };
         conn.execute("DELETE FROM group_access WHERE jid = ?1", params![j])?;
+        for table in ["reactions", "message_versions", "pending_mutations", "chat_labels", "read_markers", "chat_read_state"] {
+            conn.execute(&format!("DELETE FROM {table} WHERE chat_jid = ?1"), params![j])?;
+        }
+        // Scheduled messages not sent yet: cancelled, their text dropped.
+        r.scheduled += conn.execute(
+            "UPDATE scheduled_messages SET status = 'cancelled', payload = '{}', result = 'chat excluded', updated_at = ?2
+             WHERE target_jid = ?1 AND status = 'scheduled'",
+            params![j, db::now()],
+        )?;
         // Parked approvals and staged two-step sends to this chat.
         for (table, status_col_done) in [("pending_sends", "pending"), ("staged_sends", "staged")] {
             let mut stmt = conn.prepare(&format!(
@@ -610,6 +621,48 @@ mod tests {
             assert_eq!(db::read_chat(c, DM, None, None, 10)?.len(), 1);
             let actions: Vec<_> = db::recent_audit(c, 10)?.into_iter().map(|a| a.action).collect();
             assert!(actions.contains(&"exclude_chat".to_string()) && actions.contains(&"include_chat".to_string()));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn exclusion_purges_reactions_edits_labels_and_schedules() {
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            insert_message(c, &msg(DM, "A", "first text"))?;
+            db::apply_edit(c, DM, "A", "second text", db::now())?;
+            db::apply_reaction(c, &db::NewReaction {
+                chat_jid: DM.into(), target_id: "A".into(), reactor_jid: Some(DM.into()),
+                emoji: "👍".into(), ts: db::now(), ..Default::default()
+            })?;
+            db::upsert_wa_label(c, "1", Some("Clients"), None, Some("custom"), false)?;
+            db::set_wa_label_association(c, "1", DM, true)?;
+            c.execute(
+                "INSERT INTO scheduled_messages (id, created_at, actor, target_jid, payload, due_at, timezone, status, updated_at)
+                 VALUES ('s1', 0, 'a', ?1, '{\"text\":\"later\"}', 9999999999, 'UTC', 'scheduled', 0)",
+                params![DM],
+            )?;
+            let report = exclude_chat(c, DM, None, "test")?;
+            assert_eq!(report.scheduled, 1);
+            let count = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [], |r| r.get(0))?) };
+            for t in ["reactions", "message_versions", "chat_labels", "pending_mutations"] {
+                assert_eq!(count(&format!("SELECT count(*) FROM {t}"))?, 0, "{t}");
+            }
+            assert_eq!(count("SELECT count(*) FROM scheduled_messages WHERE payload = '{}' AND status = 'cancelled'")?, 1);
+
+            // Later traffic for the chat is dropped, including edits for unknown messages.
+            assert!(!db::apply_edit(c, DM, "Z", "text of an unknown message", db::now())?);
+            assert!(!db::apply_revoke(c, DM, "Y", db::now())?);
+            assert!(!db::apply_reaction(c, &db::NewReaction {
+                chat_jid: DM.into(), target_id: "Z".into(), reactor_jid: Some(DM.into()),
+                emoji: "❤️".into(), ts: db::now(), ..Default::default()
+            })?);
+            db::set_wa_label_association(c, "1", DM, true)?;
+            db::set_wa_favorites(c, &[DM.into()])?;
+            for t in ["reactions", "pending_mutations", "chat_labels"] {
+                assert_eq!(count(&format!("SELECT count(*) FROM {t}"))?, 0, "{t} after exclusion");
+            }
             Ok(())
         })
         .unwrap();

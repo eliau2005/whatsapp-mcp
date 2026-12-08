@@ -734,8 +734,8 @@ fn exclude(config: Config, action: ExcludeCmd, account: Option<&str>) -> Result<
             let report = db.with(|c| access::exclude_chat(c, &jid, note.as_deref(), "cli"))?;
             let files = db.with(|c| access::sweep_trash(c, &media))?;
             println!(
-                "Excluded {jid}. Deleted {} messages, {} chat entries, {} contacts, {} files; cancelled {} pending approvals and {} unconfirmed sends.",
-                report.messages, report.chats, report.contacts, files, report.pending_sends, report.staged_sends
+                "Excluded {jid}. Deleted {} messages, {} chat entries, {} contacts, {} files; cancelled {} pending approvals, {} unconfirmed sends and {} scheduled messages.",
+                report.messages, report.chats, report.contacts, files, report.pending_sends, report.staged_sends, report.scheduled
             );
         }
         ExcludeCmd::Remove { chat } => {

@@ -105,8 +105,8 @@ Run it as an unprivileged user (e.g. a systemd unit with `User=whatsapp-mcp`, `D
 
 | Tool | What it does |
 |---|---|
-| `list_chats` | Chats by recency with unread counts and last-message preview; filter by name/number, unread, archived. |
-| `read_chat` | Messages of one chat (oldest first), paging with `before` / `after`. |
+| `list_chats` | Chats by recency with unread counts and last-message preview, plus WhatsApp state (pinned, muted, archived), labels/tags and automatic categories; filter by name/number, unread, archived, `label` or `category`. |
+| `read_chat` | Messages of one chat (oldest first), paging with `before` / `after`. Reactions appear on the message they react to (`reactions: 👍×2 (Dana, me)`); edited messages are marked `(edited)` and deleted ones `(deleted by sender)`, with earlier text on request (`include_history`, `show_deleted`). |
 | `search_messages` | FTS5 full-text search (diacritics-insensitive, `prefix*`), optionally per chat and time range. |
 | `search_contacts` | Contacts and chats by name or phone number. Returns JIDs for the other tools. |
 | `prepare_send` | Step 1 of sending: checks the policy and **stages** a text or a file (base64 or URL, SSRF-protected) without sending it. Returns a preview (recipient name + number/JID, the full text or file details, the message being replied to) and a single-use `confirm_token` (valid `policy.send_confirmation_ttl_secs`, default 10 min, bound to the Claude connection and the account). |
@@ -117,6 +117,9 @@ Run it as an unprivileged user (e.g. a systemd unit with `User=whatsapp-mcp`, `D
 | `list_media` | Media (image / video / audio / voice / document / sticker) in one chat or across chats, newest first, filtered by kind, sender (name, phone number or `me`), time range and download status, with paging. Answers "all documents Beni sent this month" in one call; returns message ids for `download_media`. |
 | `retry_media` | Queue failed media for **recovery** by message ids, chat and/or time range (`from` alone = all failed since a date); reports how many were queued and the queue's progress. Without arguments it only reports progress. |
 | `list_accounts` | The WhatsApp accounts this connection may use (name, phone number, state). |
+| `list_labels` | WhatsApp labels and custom chat lists (synced, read-only), custom tags (server-side) with chat counts, and the automatic categories. |
+| `tag_chats` | Add/remove custom tags on chats; tags are created on the fly and never sent to WhatsApp. Also manageable in the dashboard (`/admin/labels`). |
+| `react` | React to a message with an emoji (empty emoji removes your reaction). Goes through the same send policy (access rules, approvals, rate limits, audit) as `send_message`. |
 | `mark_read` | Send read receipts for specific messages or everything unread in a chat. **Disabled by default** (`policy.allow_mark_read`): the tool isn't offered to Claude unless you enable it, so reading chats through Claude never turns your blue ticks on. |
 | `schedule_message` | Schedule a text (optionally a reply) for later: ISO 8601 with offset, a local `YYYY-MM-DD HH:MM` / `tomorrow 08:30` / `18:00` in `schedule.timezone` (default `Asia/Jerusalem`), or relative (`in 2h`, `in 1h 30m`). Returns a preview and an id. Unknown recipients are flagged at once: at the due time the message waits for your approval. |
 | `list_scheduled` | Scheduled messages and their status (`scheduled`, `sent`, `pending_approval`, `failed`, `missed`, `cancelled`, `interrupted`). |
@@ -204,6 +207,17 @@ recovers such files by asking the **phone** to upload them again, and so does th
 
 The phone must be online for recovery. Re-upload requests go to your own phone only; nothing is sent
 to your contacts.
+**Chat organisation.** Pins, mutes, archive state, WhatsApp Business labels, the custom chat lists of
+regular WhatsApp (they sync as labels) and the Favorites list are synced from the phone. Custom tags are
+kept only on this server. Automatic categories are computed when you ask: `direct`, `group`,
+`saved_contact`, `unknown_number`, `business`, `active` (last message within 7 days), `dormant`
+(nothing for 90+ days), `waiting_for_reply` (last message from them), `unread`, `pinned`, `muted`,
+`archived`.
+
+**Edits and deletions** keep their history: every earlier text of an edited message and the text of a
+message deleted for everyone are stored (encrypted, like everything else) and shown only on request.
+Search indexes the current text only. Edits or deletions that arrive before the message itself are
+applied when it arrives.
 
 ## Security model
 
