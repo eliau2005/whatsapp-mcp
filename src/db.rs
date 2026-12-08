@@ -1137,14 +1137,23 @@ pub fn mark_chat_unread_local(conn: &Connection, chat_jid: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn mark_chat_read_local(conn: &Connection, chat_jid: &str) -> Result<()> {
+/// App-state `markChatAsRead`: incoming messages up to `until_ts` (all when
+/// absent) plus any explicitly listed message ids become read.
+pub fn mark_chat_read_until(conn: &Connection, chat_jid: &str, until_ts: Option<i64>, ids: &[String]) -> Result<usize> {
     let chat_jid = &canonical_jid(conn, chat_jid)?;
-    conn.execute(
-        "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND from_me = 0",
-        params![chat_jid],
+    let mut changed = conn.execute(
+        "UPDATE messages SET is_read = 1
+         WHERE chat_jid = ?1 AND from_me = 0 AND is_read = 0 AND (?2 IS NULL OR ts <= ?2)",
+        params![chat_jid, until_ts],
     )?;
-    conn.execute("UPDATE chats SET unread_count = 0 WHERE jid = ?1", params![chat_jid])?;
-    Ok(())
+    for id in ids {
+        changed += conn.execute(
+            "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND id = ?2 AND is_read = 0",
+            params![chat_jid, id],
+        )?;
+    }
+    recompute_unread(conn, chat_jid)?;
+    Ok(changed)
 }
 
 pub fn set_media_result(
@@ -1649,15 +1658,23 @@ mod tests {
             assert_eq!(get_chat(c, C)?.unwrap().unread_count, 1);
             assert_eq!(get_chat(c, C)?.unwrap().last_from_me, Some(false));
 
+            // markChatAsRead up to a timestamp leaves later messages unread.
+            insert_message(c, &msg(C, "I5", "later", 20, false))?;
+            assert_eq!(mark_chat_read_until(c, C, Some(14), &[])?, 1);
+            assert_eq!(get_chat(c, C)?.unwrap().unread_count, 1, "I5 is after the range");
+            assert_eq!(mark_chat_read_until(c, C, Some(0), &["I5".into()])?, 1);
+            assert_eq!(get_chat(c, C)?.unwrap().unread_count, 0);
+            insert_message(c, &msg(C, "I6", "again", 21, false))?;
+
             // App-state sync: chat read elsewhere, then marked unread elsewhere.
-            mark_chat_read_local(c, C)?;
+            mark_chat_read_until(c, C, None, &[])?;
             assert_eq!(get_chat(c, C)?.unwrap().unread_count, 0);
             mark_chat_unread_local(c, C)?;
             assert_eq!(get_chat(c, C)?.unwrap().unread_count, 1);
 
             // History counts become per-message flags after the last reply only.
             apply_unread_count(c, C, 5)?;
-            assert_eq!(get_chat(c, C)?.unwrap().unread_count, 1, "only messages after my reply can be unread");
+            assert_eq!(get_chat(c, C)?.unwrap().unread_count, 3, "only the 3 messages after my reply can be unread");
             Ok(())
         })
         .unwrap();

@@ -1084,25 +1084,49 @@ impl Inner {
                 self.db.call(move |c| db::upsert_contact(c, &up)).await?;
             }
             Event::MarkChatAsReadUpdate(u) => {
-                // App-state sync: the owner marked the chat read/unread on another device.
+                // App-state sync: the owner marked the chat read/unread on another
+                // device (e.g. from the chat list). A read carries the range it covers.
                 let jid = u.jid.to_non_ad_string();
+                let range = u.action.message_range.as_option();
+                let until = range.and_then(|r| r.last_message_timestamp).map(normalize_epoch);
+                let ids: Vec<String> = range
+                    .map(|r| {
+                        r.messages
+                            .iter()
+                            .filter_map(|m| m.key.as_option().and_then(|k| k.id.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                tracing::info!(target: "receipts", kind = "app_state_mark_chat_as_read", chat = %jid,
+                    read = ?u.action.read, until = ?until, listed = ids.len(), from_full_sync = u.from_full_sync);
                 match u.action.read {
-                    Some(true) => self.db.call(move |c| db::mark_chat_read_local(c, &jid)).await?,
+                    Some(true) => {
+                        let n = self
+                            .db
+                            .call(move |c| db::mark_chat_read_until(c, &jid, until, &ids))
+                            .await?;
+                        tracing::info!(target: "receipts", marked_read = n, "chat marked read on another device");
+                    }
                     Some(false) => self.db.call(move |c| db::mark_chat_unread_local(c, &jid)).await?,
                     None => {}
                 }
             }
             Event::Receipt(r) => {
-                // "read-self": the owner read these messages on another device.
                 use whatsapp_rust::wacore::types::presence::ReceiptType;
+                let chat = r.source.chat.to_non_ad_string();
+                tracing::info!(target: "receipts", kind = ?r.r#type, chat = %chat,
+                    sender = %r.source.sender.to_non_ad_string(), from_me = r.source.is_from_me,
+                    ids = r.message_ids.len(), offline = r.offline, "receipt");
+                // Read on another of the owner's devices (sent even when read
+                // receipts are turned off in privacy settings). The library
+                // re-addresses these to the peer's chat as ReadSelf/PlayedSelf.
                 if matches!(r.r#type, ReceiptType::ReadSelf | ReceiptType::PlayedSelf) {
-                    let chat = r.source.chat.to_non_ad_string();
                     let ids: Vec<String> = r.message_ids.iter().map(|i| i.to_string()).collect();
                     let n = self
                         .db
                         .call(move |c| db::mark_ids_read_anywhere(c, &chat, &ids))
                         .await?;
-                    tracing::debug!(marked = n, "read on another device");
+                    tracing::info!(target: "receipts", marked_read = n, "messages read on another device");
                 }
             }
             Event::ArchiveUpdate(u) => {
@@ -1381,6 +1405,11 @@ impl Inner {
         }
         Ok(())
     }
+}
+
+/// App-state timestamps are seconds; tolerate milliseconds.
+fn normalize_epoch(t: i64) -> i64 {
+    if t > 100_000_000_000 { t / 1000 } else { t }
 }
 
 /// `(lid_user, phone_user)` if one JID is a LID and the other a phone number.
