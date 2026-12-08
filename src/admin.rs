@@ -1274,10 +1274,14 @@ async fn transcription_card(app: &App, csrf: &str) -> String {
     } else {
         card.push_str("<p class=hint>Automatic transcription is off in the config file (<code>transcription.enabled</code>). Claude can still ask for a transcript with <code>transcribe_voice</code>.</p>");
     }
-    let google = if st.google_key_set {
-        "<span class=\"badge ok\">API key set</span>".to_string()
-    } else {
-        "<b>not configured</b>".to_string()
+    let google = match (&st.google_paused, st.google_key_set) {
+        (Some((until, why)), true) => format!(
+            "<span class=\"badge bad\">key rejected by Google</span><span class=sub>{}. Voice notes use the local engine; Google is tried again after {}. Check that the Speech-to-Text API is enabled in the key's Google Cloud project and that the key's API restrictions allow it, then save the key again.</span>",
+            esc(why),
+            fmt_ts(*until)
+        ),
+        (_, true) => "<span class=\"badge ok\">API key set</span>".to_string(),
+        _ => "<b>not configured</b>".to_string(),
     };
     let _ = write!(
         card,

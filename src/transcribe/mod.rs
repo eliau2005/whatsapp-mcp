@@ -90,7 +90,13 @@ pub struct SttStatus {
     pub model: Option<ModelStatus>,
     pub model_path: Option<String>,
     pub model_loaded: bool,
+    /// Google rejected the key (401/403): skipped until this time, and why.
+    pub google_paused: Option<(i64, String)>,
 }
+
+/// How long Google is skipped after it rejected the key (permissions,
+/// disabled API): a wrong key would otherwise fail once per voice note.
+const GOOGLE_PAUSE_SECS: i64 = 30 * 60;
 
 enum Plan {
     Run(Vec<Arc<dyn Engine>>),
@@ -110,6 +116,7 @@ pub struct Stt {
     server_db: Db,
     http: reqwest::Client,
     google_key: RwLock<Option<String>>,
+    google_paused: Mutex<Option<(i64, String)>>,
     model: Option<Arc<ModelManager>>,
     local: RwLock<Option<Arc<dyn Engine>>>,
     wakers: Mutex<HashMap<String, Arc<Notify>>>,
@@ -149,6 +156,7 @@ impl Stt {
             server_db,
             http,
             google_key: RwLock::new(google_key),
+            google_paused: Mutex::new(None),
             model,
             local: RwLock::new(local),
             wakers: Mutex::new(HashMap::new()),
@@ -190,11 +198,40 @@ impl Stt {
             })
             .await?;
         *self.google_key.write().unwrap_or_else(|e| e.into_inner()) = key;
+        *self.google_paused.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.wake_all();
         Ok(())
     }
 
+    /// Google's rejection of the key, while it lasts.
+    fn google_paused(&self) -> Option<(i64, String)> {
+        let mut p = self.google_paused.lock().unwrap_or_else(|e| e.into_inner());
+        if p.as_ref().is_some_and(|(until, _)| *until <= db::now()) {
+            *p = None;
+        }
+        p.clone()
+    }
+
+    /// Google refused the key itself (not this one note): stop asking it for a while.
+    fn note_google_error(&self, error: &str) {
+        if !(error.contains("(HTTP 401)") || error.contains("(HTTP 403)")) {
+            return;
+        }
+        let mut p = self.google_paused.lock().unwrap_or_else(|e| e.into_inner());
+        if p.is_none() {
+            tracing::warn!(
+                error,
+                minutes = GOOGLE_PAUSE_SECS / 60,
+                "Google Speech-to-Text rejected the API key; using the local engine meanwhile"
+            );
+        }
+        *p = Some((db::now() + GOOGLE_PAUSE_SECS, error.to_string()));
+    }
+
     fn google(&self) -> Option<Arc<dyn Engine>> {
+        if self.google_paused().is_some() {
+            return None;
+        }
         let key = self.google_key.read().unwrap_or_else(|e| e.into_inner()).clone()?;
         let t = &self.cfg.transcription;
         Some(Arc::new(google::GoogleEngine {
@@ -218,6 +255,7 @@ impl Stt {
             model: self.model.as_ref().map(|m| m.status()),
             model_path: self.model.as_ref().map(|m| m.path().display().to_string()),
             model_loaded: local.is_some_and(|l| l.loaded()),
+            google_paused: self.google_paused(),
         }
     }
 
@@ -475,8 +513,12 @@ impl Stt {
                     return Ok(Outcome::Done { engine: engine.name(), transcript });
                 }
                 Err(e) => {
-                    tracing::warn!(rowid, engine = engine.name(), error = %format!("{e:#}"), "transcription attempt failed");
-                    errors.push(format!("{}: {e:#}", engine.name()));
+                    let error = format!("{e:#}");
+                    tracing::warn!(rowid, engine = engine.name(), error = %error, "transcription attempt failed");
+                    if engine.name() == "google" {
+                        self.note_google_error(&error);
+                    }
+                    errors.push(format!("{}: {error}", engine.name()));
                 }
             }
         }
@@ -838,6 +880,49 @@ mod tests {
         assert!(!e.stt.google_key_set());
         let stored = e.stt.server_db.call(|c| db::kv_get(c, GOOGLE_KEY)).await.unwrap();
         assert_eq!(stored, None);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_google_key_is_paused() {
+        use axum::routing::post;
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h2 = hits.clone();
+        let base = serve(axum::Router::new().route(
+            "/v1/speech:recognize",
+            post(move || {
+                h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    (
+                        axum::http::StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({"error": {"code": 403, "message": "Permission denied on the service.", "status": "PERMISSION_DENIED"}})),
+                    )
+                }
+            }),
+        ))
+        .await;
+        let e = env(|c| c.transcription.google_endpoint = base.clone()).await;
+        let local = MockEngine::new("local", "מקומי");
+        e.stt.set_local_engine(Some(local.clone()));
+        e.stt.set_google_key(Some("AIzaRejected".into())).await.unwrap();
+
+        // The first note tries Google, is refused, and is transcribed locally.
+        let a = voice(&e.acct, "A", db::now(), 5).await;
+        e.stt.cycle(&e.acct).await.unwrap();
+        assert_eq!(row(&e.acct, a).await.transcript_engine.as_deref(), Some("local"));
+        let paused = e.stt.status().google_paused.expect("paused");
+        assert!(paused.1.contains("Permission denied") && paused.0 > db::now());
+        // Later notes skip Google entirely.
+        for id in ["B", "C", "D"] {
+            voice(&e.acct, id, db::now(), 5).await;
+        }
+        e.stt.cycle(&e.acct).await.unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "Google is asked once");
+        assert_eq!(local.calls(), 4);
+        // Server errors do not pause; saving a key resumes Google.
+        e.stt.set_google_key(Some("AIzaNewKey".into())).await.unwrap();
+        assert!(e.stt.status().google_paused.is_none());
+        e.stt.note_google_error("google: Google Speech-to-Text error (HTTP 503): backend down");
+        assert!(e.stt.status().google_paused.is_none());
     }
 
     #[tokio::test]
