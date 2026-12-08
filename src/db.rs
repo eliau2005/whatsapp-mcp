@@ -401,6 +401,50 @@ const MIGRATIONS: &[&str] = &[
         INSERT INTO summaries_fts(rowid, title, body, tags) VALUES (new.id, new.title, new.body, new.tags);
     END;
     "#,
+    r#"
+    -- voice transcription + quoted message excerpts
+    -- Transcripts of voice notes and their job state (pending/running/done/
+    -- failed/skipped; NULL = never queued). While pending, transcript_engine
+    -- holds the requested engine (NULL = automatic).
+    ALTER TABLE messages ADD COLUMN transcript TEXT;
+    ALTER TABLE messages ADD COLUMN transcript_status TEXT;
+    ALTER TABLE messages ADD COLUMN transcript_engine TEXT;
+    ALTER TABLE messages ADD COLUMN transcript_language TEXT;
+    ALTER TABLE messages ADD COLUMN transcript_error TEXT;
+    ALTER TABLE messages ADD COLUMN transcript_priority INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE messages ADD COLUMN transcript_updated_at INTEGER;
+    CREATE INDEX messages_transcript_status ON messages(transcript_status) WHERE transcript_status IS NOT NULL;
+    CREATE INDEX messages_kind_ts ON messages(kind, ts);
+    -- The quoted message as embedded in a reply (sender and a short excerpt),
+    -- for replies to messages that are not stored.
+    ALTER TABLE messages ADD COLUMN quoted_sender_jid TEXT;
+    ALTER TABLE messages ADD COLUMN quoted_excerpt TEXT;
+    -- Full-text index over transcripts too: recreate it and index existing rows.
+    DROP TRIGGER messages_ai;
+    DROP TRIGGER messages_ad;
+    DROP TRIGGER messages_au;
+    DROP TABLE messages_fts;
+    CREATE VIRTUAL TABLE messages_fts USING fts5(
+        text, sender_name, transcript,
+        content='messages', content_rowid='rowid',
+        tokenize='unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts(rowid, text, sender_name, transcript)
+        VALUES (new.rowid, new.text, new.sender_name, new.transcript);
+    END;
+    CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, text, sender_name, transcript)
+        VALUES ('delete', old.rowid, old.text, old.sender_name, old.transcript);
+    END;
+    CREATE TRIGGER messages_au AFTER UPDATE OF text, sender_name, transcript ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, text, sender_name, transcript)
+        VALUES ('delete', old.rowid, old.text, old.sender_name, old.transcript);
+        INSERT INTO messages_fts(rowid, text, sender_name, transcript)
+        VALUES (new.rowid, new.text, new.sender_name, new.transcript);
+    END;
+    INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
+    "#,
 ];
 
 /// Schema of the server registry database (`server.db`): accounts, OAuth,
@@ -643,9 +687,25 @@ pub struct NewMessage {
     pub raw: Option<Vec<u8>>,
     pub is_read: bool,
     pub source: String,
+    /// Sender of the quoted message, as embedded in the reply.
+    pub quoted_sender_jid: Option<String>,
+    /// Short excerpt of the quoted message, as embedded in the reply.
+    pub quoted_excerpt: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// The message a reply quotes, for display.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct QuotedView {
+    /// Whether the quoted message itself is stored (else: from the reply's embedded copy).
+    pub stored: bool,
+    pub from_me: bool,
+    pub sender_jid: Option<String>,
+    pub sender_name: Option<String>,
+    pub ts: Option<i64>,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct MessageRow {
     pub rowid: i64,
     pub chat_jid: String,
@@ -670,10 +730,27 @@ pub struct MessageRow {
     pub wire_chat_jid: Option<String>,
     /// Sender address used on the wire, when it differs from `sender_jid`.
     pub wire_sender_jid: Option<String>,
+    pub transcript: Option<String>,
+    /// pending / running / done / failed / skipped (None: never queued).
+    pub transcript_status: Option<String>,
+    pub transcript_engine: Option<String>,
+    pub transcript_language: Option<String>,
+    pub transcript_error: Option<String>,
+    pub quoted_sender_jid: Option<String>,
+    pub quoted_excerpt: Option<String>,
+    /// Search: highlighted excerpt of the body.
     pub snippet: Option<String>,
+    /// Search: highlighted excerpt of the transcript, when the match is there.
+    pub transcript_snippet: Option<String>,
+    /// The quoted message (see [`attach_quotes`]).
+    pub quote: Option<QuotedView>,
 }
 
 impl MessageRow {
+    pub fn is_voice_like(&self) -> bool {
+        matches!(self.kind.as_str(), "voice" | "audio")
+    }
+
     /// Where read receipts for this message must be sent.
     pub fn receipt_chat(&self) -> &str {
         self.wire_chat_jid.as_deref().unwrap_or(&self.chat_jid)
@@ -686,7 +763,11 @@ impl MessageRow {
 
 const MESSAGE_COLS: &str = "m.rowid, m.chat_jid, m.id, m.sender_jid, m.sender_name, m.from_me, m.ts, \
     m.kind, m.text, m.quoted_id, m.media_mime, m.media_file_name, m.media_size, m.media_status, \
-    m.media_path, m.media_error, m.is_read, m.edited, m.deleted, m.wire_chat_jid, m.wire_sender_jid";
+    m.media_path, m.media_error, m.is_read, m.edited, m.deleted, m.wire_chat_jid, m.wire_sender_jid, \
+    m.transcript, m.transcript_status, m.transcript_engine, m.transcript_language, m.transcript_error, \
+    m.quoted_sender_jid, m.quoted_excerpt";
+/// Number of columns in [`MESSAGE_COLS`] (extra selected columns follow).
+const N_MESSAGE_COLS: usize = 28;
 
 fn message_from_row(r: &Row<'_>) -> rusqlite::Result<MessageRow> {
     Ok(MessageRow {
@@ -711,7 +792,16 @@ fn message_from_row(r: &Row<'_>) -> rusqlite::Result<MessageRow> {
         deleted: r.get(18)?,
         wire_chat_jid: r.get(19)?,
         wire_sender_jid: r.get(20)?,
+        transcript: r.get(21)?,
+        transcript_status: r.get(22)?,
+        transcript_engine: r.get(23)?,
+        transcript_language: r.get(24)?,
+        transcript_error: r.get(25)?,
+        quoted_sender_jid: r.get(26)?,
+        quoted_excerpt: r.get(27)?,
         snippet: None,
+        transcript_snippet: None,
+        quote: None,
     })
 }
 
@@ -758,16 +848,18 @@ pub fn insert_message(conn: &Connection, m: &NewMessage) -> Result<Option<i64>> 
     if crate::access::is_excluded(conn, &chat_jid)? {
         return Ok(None);
     }
+    let quoted_sender_jid = m.quoted_sender_jid.as_deref().map(|s| canonical_jid(conn, s)).transpose()?;
     let m = &NewMessage {
         chat_jid,
         sender_jid,
+        quoted_sender_jid,
         ..m.clone()
     };
     let inserted = conn.execute(
         "INSERT INTO messages (chat_jid, id, sender_jid, sender_name, from_me, ts, kind, text, quoted_id,
             media_mime, media_file_name, media_size, media_status, raw, is_read, source,
-            wire_chat_jid, wire_sender_jid)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            wire_chat_jid, wire_sender_jid, quoted_sender_jid, quoted_excerpt)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
          ON CONFLICT(chat_jid, id) DO NOTHING",
         params![
             m.chat_jid,
@@ -788,6 +880,8 @@ pub fn insert_message(conn: &Connection, m: &NewMessage) -> Result<Option<i64>> 
             m.source,
             wire_chat,
             wire_sender,
+            m.quoted_sender_jid,
+            m.quoted_excerpt,
         ],
     )? > 0;
     if !inserted {
@@ -1228,6 +1322,10 @@ pub fn record_lid_mapping(conn: &Connection, lid_user: &str, pn_user: &str) -> R
     moved += conn.execute(
         "UPDATE messages SET sender_jid = ?2, wire_sender_jid = COALESCE(wire_sender_jid, sender_jid)
          WHERE sender_jid = ?1",
+        params![lid, pn],
+    )?;
+    conn.execute(
+        "UPDATE messages SET quoted_sender_jid = ?2 WHERE quoted_sender_jid = ?1",
         params![lid, pn],
     )?;
 
@@ -2142,7 +2240,8 @@ pub struct SearchParams<'a> {
 
 pub fn search_messages(conn: &Connection, p: &SearchParams<'_>) -> Result<Vec<MessageRow>> {
     let sql = format!(
-        "SELECT {MESSAGE_COLS}, snippet(messages_fts, 0, '«', '»', '…', 16)
+        "SELECT {MESSAGE_COLS}, snippet(messages_fts, 0, '«', '»', '…', 16),
+                snippet(messages_fts, 2, '«', '»', '…', 24)
          FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
          WHERE messages_fts MATCH ?1
            AND (?2 IS NULL OR m.chat_jid = ?2)
@@ -2160,7 +2259,9 @@ pub fn search_messages(conn: &Connection, p: &SearchParams<'_>) -> Result<Vec<Me
             params![p.fts_query, p.chat_jid, p.from_ts, p.to_ts, p.limit, p.include_groups],
             |r| {
                 let mut m = message_from_row(r)?;
-                m.snippet = r.get(21)?;
+                m.snippet = r.get(N_MESSAGE_COLS)?;
+                let t: Option<String> = r.get(N_MESSAGE_COLS + 1)?;
+                m.transcript_snippet = t.filter(|s| s.contains('«'));
                 Ok(m)
             },
         )?
@@ -2355,6 +2456,253 @@ pub fn pending_media(conn: &Connection, limit: i64) -> Result<Vec<i64>> {
     Ok(rows)
 }
 
+pub fn get_message_by_rowid(conn: &Connection, rowid: i64) -> Result<Option<MessageRow>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {MESSAGE_COLS} FROM messages m WHERE m.rowid = ?1"),
+            params![rowid],
+            message_from_row,
+        )
+        .optional()?)
+}
+
+// ---------------------------------------------------------------------------
+// Quoted messages
+// ---------------------------------------------------------------------------
+
+/// One line of at most `max` characters (whitespace collapsed, `…` when cut).
+pub fn excerpt(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        flat.chars().take(max.saturating_sub(1)).collect::<String>() + "…"
+    } else {
+        flat
+    }
+}
+
+fn excerpt_of_stored(q: &MessageRow) -> String {
+    if q.deleted {
+        return "(message deleted)".into();
+    }
+    match q.transcript.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(t) if q.is_voice_like() => format!("[{} transcript] {t}", q.kind),
+        _ => preview_text(&q.kind, q.text.as_deref(), false),
+    }
+}
+
+/// Fill [`MessageRow::quote`] for replies (and reactions): from the stored
+/// original when we have it, otherwise from the copy embedded in the reply.
+/// `own_jid` is the account's phone-number JID, to recognise quotes of the owner.
+pub fn attach_quotes(conn: &Connection, rows: &mut [MessageRow], own_jid: Option<&str>) -> Result<()> {
+    let sql = format!("SELECT {MESSAGE_COLS} FROM messages m WHERE m.chat_jid = ?1 AND m.id = ?2");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    for m in rows.iter_mut() {
+        let Some(qid) = m.quoted_id.as_deref() else { continue };
+        let stored = stmt.query_row(params![m.chat_jid, qid], message_from_row).optional()?;
+        m.quote = match stored {
+            Some(q) => Some(QuotedView {
+                stored: true,
+                from_me: q.from_me,
+                sender_name: if q.from_me { None } else { q.sender_name.clone() },
+                excerpt: excerpt_of_stored(&q),
+                sender_jid: q.sender_jid,
+                ts: Some(q.ts),
+            }),
+            None if m.quoted_excerpt.is_some() || m.quoted_sender_jid.is_some() => {
+                let from_me = own_jid.is_some() && m.quoted_sender_jid.as_deref() == own_jid;
+                let sender_name = match (&m.quoted_sender_jid, from_me) {
+                    (Some(j), false) => get_contact(conn, j)?
+                        .and_then(|c| c.full_name.or(c.first_name).or(c.business_name).or(c.push_name)),
+                    _ => None,
+                };
+                Some(QuotedView {
+                    stored: false,
+                    from_me,
+                    sender_jid: m.quoted_sender_jid.clone(),
+                    sender_name,
+                    ts: None,
+                    excerpt: m.quoted_excerpt.clone().unwrap_or_default(),
+                })
+            }
+            None => None,
+        };
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Voice-note transcription jobs
+// ---------------------------------------------------------------------------
+
+/// When transcription first ran for this account (the backlog window is
+/// counted back from here). Set on first call.
+pub fn transcription_anchor(conn: &Connection) -> Result<i64> {
+    if let Some(v) = kv_get(conn, "transcription_anchor_at")?.and_then(|v| v.parse().ok()) {
+        return Ok(v);
+    }
+    let t = now();
+    kv_set(conn, "transcription_anchor_at", &t.to_string())?;
+    Ok(t)
+}
+
+/// Queue downloaded voice notes (and audio when `audio`) at or after `since`
+/// that were never queued. Returns how many were queued.
+pub fn queue_new_transcriptions(conn: &Connection, voice: bool, audio: bool, since: i64) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE messages SET transcript_status = 'pending', transcript_priority = 0, transcript_updated_at = ?4
+         WHERE ((kind = 'voice' AND ?1) OR (kind = 'audio' AND ?2))
+           AND ts >= ?3 AND transcript_status IS NULL AND media_status = 'downloaded' AND deleted = 0",
+        params![voice, audio, since, now()],
+    )?)
+}
+
+/// Queue all voice notes (and audio when `audio`) since `since` (all when
+/// `None`) without a transcript, including failed ones. Returns how many.
+pub fn queue_transcription_backlog(conn: &Connection, voice: bool, audio: bool, since: Option<i64>) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE messages SET transcript_status = 'pending', transcript_priority = 0, transcript_engine = NULL,
+            transcript_error = NULL, transcript_updated_at = ?4
+         WHERE ((kind = 'voice' AND ?1) OR (kind = 'audio' AND ?2))
+           AND (?3 IS NULL OR ts >= ?3) AND deleted = 0
+           AND (transcript_status IS NULL OR transcript_status = 'failed')",
+        params![voice, audio, since, now()],
+    )?)
+}
+
+/// Queue specific messages (explicit requests). Done or running messages are
+/// only queued again when `force`. `engine` is the requested engine (None = automatic).
+pub fn queue_transcriptions(
+    conn: &Connection,
+    rowids: &[i64],
+    priority: i64,
+    engine: Option<&str>,
+    force: bool,
+) -> Result<usize> {
+    let mut n = 0;
+    for rowid in rowids {
+        n += conn.execute(
+            "UPDATE messages SET transcript_status = 'pending', transcript_priority = ?2,
+                transcript_engine = ?3, transcript_error = NULL, transcript_updated_at = ?5
+             WHERE rowid = ?1 AND (?4 OR transcript_status IS NULL OR transcript_status IN ('failed', 'skipped', 'pending'))
+               AND COALESCE(transcript_status, '') != 'running'",
+            params![rowid, priority, engine, force, now()],
+        )?;
+    }
+    Ok(n)
+}
+
+/// After a restart nothing is running any more.
+pub fn reset_running_transcriptions(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE messages SET transcript_status = 'pending' WHERE transcript_status = 'running'",
+        [],
+    )?)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptionJob {
+    pub rowid: i64,
+    /// Requested engine (None = automatic).
+    pub engine: Option<String>,
+}
+
+/// Pending jobs, explicit requests first, then newest first.
+pub fn next_transcription_jobs(conn: &Connection, limit: i64) -> Result<Vec<TranscriptionJob>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT rowid, transcript_engine FROM messages WHERE transcript_status = 'pending'
+         ORDER BY transcript_priority DESC, ts DESC, rowid DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit], |r| Ok(TranscriptionJob { rowid: r.get(0)?, engine: r.get(1)? }))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Claim a pending job; false if someone else has it or it was not pending.
+pub fn start_transcription(conn: &Connection, rowid: i64) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE messages SET transcript_status = 'running', transcript_updated_at = ?2
+         WHERE rowid = ?1 AND transcript_status = 'pending'",
+        params![rowid, now()],
+    )? > 0)
+}
+
+/// Record the outcome of a job. The transcript text is only replaced on success.
+pub fn finish_transcription(
+    conn: &Connection,
+    rowid: i64,
+    status: &str,
+    engine: Option<&str>,
+    language: Option<&str>,
+    text: Option<&str>,
+    error: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE messages SET transcript_status = ?2, transcript_engine = ?3, transcript_language = ?4,
+            transcript = CASE WHEN ?2 = 'done' THEN ?5 ELSE transcript END,
+            transcript_error = ?6, transcript_priority = 0, transcript_updated_at = ?7
+         WHERE rowid = ?1",
+        params![rowid, status, engine, language, text, error, now()],
+    )?;
+    Ok(())
+}
+
+/// Voice notes (and audio when `audio`) of a chat in a time range, oldest first.
+pub fn voice_messages(
+    conn: &Connection,
+    chat_jid: &str,
+    from_ts: Option<i64>,
+    to_ts: Option<i64>,
+    audio: bool,
+    limit: i64,
+) -> Result<Vec<MessageRow>> {
+    let sql = format!(
+        "SELECT {MESSAGE_COLS} FROM messages m
+         WHERE m.chat_jid = ?1 AND (m.kind = 'voice' OR (?4 AND m.kind = 'audio')) AND m.deleted = 0
+           AND (?2 IS NULL OR m.ts >= ?2) AND (?3 IS NULL OR m.ts <= ?3)
+         ORDER BY m.ts DESC LIMIT ?5"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt
+        .query_map(params![chat_jid, from_ts, to_ts, audio, limit], message_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.reverse();
+    Ok(rows)
+}
+
+#[derive(Debug, Default, Clone, Serialize, PartialEq)]
+pub struct TranscriptionStats {
+    pub done: i64,
+    pub pending: i64,
+    pub running: i64,
+    pub failed: i64,
+    pub skipped: i64,
+    /// Voice notes never queued (older than the backlog window, or media missing).
+    pub not_queued: i64,
+}
+
+pub fn transcription_stats(conn: &Connection) -> Result<TranscriptionStats> {
+    let mut s = TranscriptionStats::default();
+    let mut stmt = conn.prepare(
+        "SELECT transcript_status, count(*) FROM messages WHERE kind IN ('voice', 'audio') AND deleted = 0
+         GROUP BY transcript_status",
+    )?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (status, n) in rows {
+        match status.as_deref() {
+            Some("done") => s.done += n,
+            Some("pending") => s.pending += n,
+            Some("running") => s.running += n,
+            Some("failed") => s.failed += n,
+            Some("skipped") => s.skipped += n,
+            _ => s.not_queued += n,
+        }
+    }
+    Ok(s)
+}
+
 #[derive(Debug, Serialize)]
 pub struct Stats {
     pub chats: i64,
@@ -2390,16 +2738,6 @@ pub fn stats(conn: &Connection) -> Result<Stats> {
 // ---------------------------------------------------------------------------
 // Media recovery queue and media listing
 // ---------------------------------------------------------------------------
-
-pub fn get_message_by_rowid(conn: &Connection, rowid: i64) -> Result<Option<MessageRow>> {
-    Ok(conn
-        .query_row(
-            &format!("SELECT {MESSAGE_COLS} FROM messages m WHERE m.rowid = ?1"),
-            params![rowid],
-            message_from_row,
-        )
-        .optional()?)
-}
 
 /// Everything needed to (re)download one message's media.
 #[derive(Debug, Clone)]
@@ -3592,6 +3930,136 @@ mod tests {
         .unwrap();
     }
 
+    fn search(c: &Connection, words: &str) -> Result<Vec<MessageRow>> {
+        let q = fts_query(words, false).unwrap();
+        search_messages(c, &SearchParams { fts_query: &q, chat_jid: None, from_ts: None, to_ts: None, include_groups: true, limit: 10 })
+    }
+
+    #[test]
+    fn upgrade_reindexes_existing_messages_and_indexes_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        let keys = Keys::derive("test master secret that is at least 32 chars");
+        {
+            // A database from before this migration, with indexed messages.
+            let conn = open_connection(&path, &keys.messages_db).unwrap();
+            for sql in &MIGRATIONS[..2] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute(
+                "INSERT INTO messages (chat_jid, id, from_me, ts, kind, text, source)
+                 VALUES ('1@s.whatsapp.net', 'OLD', 0, 1, 'text', 'legacy words', 'live')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path, &keys.messages_db).unwrap();
+        db.with(|c| {
+            assert_eq!(search(c, "legacy")?.len(), 1, "existing rows are in the rebuilt index");
+            let rowid = insert_message(c, &NewMessage { kind: "voice".into(), text: Some("(4s)".into()), ..msg("1@s.whatsapp.net", "V", "", 5, false) })?.unwrap();
+            assert!(search(c, "חדש")?.is_empty());
+            finish_transcription(c, rowid, "done", Some("local"), Some("he"), Some("קול חדש לגמרי"), None)?;
+            let hits = search(c, "חדש")?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].transcript_snippet.as_deref(), Some("קול «חדש» לגמרי"));
+            assert_eq!(hits[0].snippet.as_deref(), Some("(4s)"), "the body is not highlighted");
+            // A failed re-transcription keeps the transcript; a new one replaces it.
+            finish_transcription(c, rowid, "failed", None, None, None, Some("boom"))?;
+            assert_eq!(search(c, "חדש")?.len(), 1);
+            finish_transcription(c, rowid, "done", Some("google"), Some("he"), Some("משהו אחר"), None)?;
+            assert!(search(c, "חדש")?.is_empty());
+            assert_eq!(search(c, "אחר")?.len(), 1);
+            c.execute("DELETE FROM messages WHERE rowid = ?1", [rowid])?;
+            assert!(search(c, "אחר")?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn transcription_queue() {
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            let voice = |id: &str, ts: i64, status: &str| NewMessage {
+                kind: "voice".into(),
+                media_status: Some(status.into()),
+                ..msg("1@s.whatsapp.net", id, "", ts, false)
+            };
+            let a = insert_message(c, &voice("A", 100, "downloaded"))?.unwrap();
+            let b = insert_message(c, &voice("B", 200, "downloaded"))?.unwrap();
+            let _not_yet = insert_message(c, &voice("C", 300, "pending"))?.unwrap();
+            let old = insert_message(c, &voice("D", 10, "downloaded"))?.unwrap();
+            let audio = insert_message(c, &NewMessage { kind: "audio".into(), ..voice("E", 400, "downloaded") })?.unwrap();
+            assert_eq!(queue_new_transcriptions(c, true, false, 50)?, 2, "only downloaded voice notes in the window");
+            assert_eq!(queue_new_transcriptions(c, true, false, 50)?, 0, "idempotent");
+            // Explicit requests come first, then newest first.
+            queue_transcriptions(c, &[old], 1, Some("local"), false)?;
+            let jobs = next_transcription_jobs(c, 10)?;
+            assert_eq!(jobs.iter().map(|j| j.rowid).collect::<Vec<_>>(), [old, b, a]);
+            assert_eq!(jobs[0].engine.as_deref(), Some("local"));
+            assert!(start_transcription(c, b)?);
+            assert!(!start_transcription(c, b)?, "claimed once");
+            assert_eq!(queue_transcriptions(c, &[b], 1, None, true)?, 0, "a running job is left alone");
+            finish_transcription(c, b, "done", Some("local"), Some("he"), Some("text"), None)?;
+            assert_eq!(queue_transcriptions(c, &[b], 1, None, false)?, 0, "done stays done");
+            assert_eq!(queue_transcriptions(c, &[b], 1, None, true)?, 1, "unless forced");
+            assert!(start_transcription(c, a)?);
+            assert_eq!(reset_running_transcriptions(c)?, 1);
+            let s = transcription_stats(c)?;
+            assert_eq!((s.pending, s.not_queued), (3, 2));
+            assert_eq!(queue_transcription_backlog(c, true, true, None)?, 2, "C and the audio file");
+            let _ = audio;
+            assert_eq!(voice_messages(c, "1@s.whatsapp.net", Some(100), Some(300), false, 10)?.len(), 3);
+            let anchor = transcription_anchor(c)?;
+            assert_eq!(transcription_anchor(c)?, anchor, "fixed once set");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn quotes_come_from_the_store_or_the_embedded_copy() {
+        const C: &str = "972500000003@s.whatsapp.net";
+        const LID: &str = "555000111222333@lid";
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            insert_message(c, &msg(C, "ORIG", "the original   message\nwith lines", 10, true))?;
+            insert_message(c, &NewMessage { quoted_id: Some("ORIG".into()), ..msg(C, "R1", "reply", 20, false) })?;
+            insert_message(c, &NewMessage {
+                quoted_id: Some("GONE".into()),
+                quoted_sender_jid: Some(LID.into()),
+                quoted_excerpt: Some("long gone".into()),
+                ..msg(C, "R2", "reply 2", 30, false)
+            })?;
+            insert_message(c, &NewMessage {
+                quoted_id: Some("MINE".into()),
+                quoted_sender_jid: Some("972500000099@s.whatsapp.net".into()),
+                quoted_excerpt: Some("something I said".into()),
+                ..msg(C, "R3", "reply 3", 40, false)
+            })?;
+            // The LID of the quoted sender becomes known later.
+            record_lid_mapping(c, "555000111222333", "972500000004")?;
+            upsert_contact(c, &ContactUpdate { jid: "972500000004@s.whatsapp.net".into(), push_name: Some("Gal".into()), ..Default::default() })?;
+            let mut rows = read_chat(c, C, None, None, 10)?;
+            attach_quotes(c, &mut rows, Some("972500000099@s.whatsapp.net"))?;
+            assert_eq!(rows[0].quote, None);
+            let q1 = rows[1].quote.clone().unwrap();
+            assert!(q1.stored && q1.from_me);
+            assert_eq!((q1.ts, q1.excerpt.as_str()), (Some(10), "the original   message\nwith lines"));
+            assert_eq!(excerpt(&q1.excerpt, 20), "the original messag…");
+            let q2 = rows[2].quote.clone().unwrap();
+            assert!(!q2.stored && !q2.from_me);
+            assert_eq!(q2.sender_jid.as_deref(), Some("972500000004@s.whatsapp.net"));
+            assert_eq!(q2.sender_name.as_deref(), Some("Gal"));
+            assert_eq!((q2.ts, q2.excerpt.as_str()), (None, "long gone"));
+            let q3 = rows[3].quote.clone().unwrap();
+            assert!(q3.from_me && q3.sender_name.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn export_is_encrypted_with_given_key() {
         let (dir, db) = temp_db();
@@ -3781,7 +4249,7 @@ mod tests {
         .unwrap();
     }
 
-    fn search(c: &Connection, q: &str) -> Vec<MessageRow> {
+    fn search_current(c: &Connection, q: &str) -> Vec<MessageRow> {
         let q = fts_query(q, false).unwrap();
         search_messages(c, &SearchParams { fts_query: &q, chat_jid: None, from_ts: None, to_ts: None, include_groups: true, limit: 10 }).unwrap()
     }
@@ -3809,8 +4277,8 @@ mod tests {
                 [("meet at five".to_string(), 100), ("meet at six".into(), 110), ("meet at half past six".into(), 120)]
             );
             // FTS indexes the current text only.
-            assert_eq!(search(c, "seven").len(), 1);
-            assert!(search(c, "five").is_empty());
+            assert_eq!(search_current(c, "seven").len(), 1);
+            assert!(search_current(c, "five").is_empty());
 
             // Deletion keeps the last text out of the index but on record.
             assert!(apply_revoke(c, C, "E", 140)?);
@@ -3820,7 +4288,7 @@ mod tests {
             assert_eq!(x.deleted_at, Some(140));
             assert_eq!(x.deleted_text(), Some("meet at seven"));
             assert_eq!(x.previous_versions().count(), 3);
-            assert!(search(c, "seven").is_empty());
+            assert!(search_current(c, "seven").is_empty());
             assert_eq!(get_chat(c, C)?.unwrap().last_message_preview.as_deref(), Some("(message deleted)"));
 
             // Edits and deletions that arrive before their message wait for it.

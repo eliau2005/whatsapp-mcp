@@ -26,6 +26,7 @@ pub struct Config {
     pub logging: LoggingConfig,
     pub schedule: ScheduleConfig,
     pub insights: InsightsConfig,
+    pub transcription: TranscriptionConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +197,59 @@ pub struct WebhookConfig {
     pub disconnect_grace_secs: u64,
 }
 
+/// Voice-note transcription. Google Speech-to-Text is used when the owner has
+/// set an API key in the dashboard; otherwise (and as a fallback) a local
+/// whisper.cpp model, downloaded on first use into `<data_dir>/models`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TranscriptionConfig {
+    /// Transcribe voice notes automatically as they arrive (and the backlog).
+    pub enabled: bool,
+    /// Message kinds transcribed automatically: `voice` (push-to-talk notes) and
+    /// optionally `audio` (forwarded audio files; only Ogg/Opus is supported).
+    pub kinds: Vec<String>,
+    /// Voice notes from this many days before the feature first ran are
+    /// transcribed automatically (newest first); older ones on request.
+    pub backlog_days: u32,
+    /// Longer recordings are skipped.
+    pub max_duration_secs: u64,
+    /// `transcribe_voice` waits this long for small requests before reporting
+    /// them as queued.
+    pub sync_timeout_secs: u64,
+    /// Requests with more voice notes than this are queued, not awaited.
+    pub sync_max_messages: usize,
+
+    /// Use the local whisper.cpp engine (when built with the `local-stt` feature).
+    pub local_enabled: bool,
+    /// ggml Whisper model, downloaded on first use. Default: ivrit.ai Hebrew
+    /// whisper-large-v3-turbo, q8_0 quantization (874 MB).
+    pub model_url: String,
+    /// Expected SHA-256 (hex) of the model file; checked after download and
+    /// before first use. Empty = not checked.
+    pub model_sha256: String,
+    /// Expected size in bytes (0 = not checked).
+    pub model_size: u64,
+    /// Model file location; default `<data_dir>/models/<file name of model_url>`.
+    pub model_path: Option<PathBuf>,
+    /// CPU threads for whisper.cpp (0 = number of cores minus one, at most 8).
+    pub threads: usize,
+    /// Spoken language for the local engine (`he`, `en`, ... or `auto` to detect).
+    pub language: String,
+    /// Beam search width for the local engine (1 = greedy, faster).
+    pub beam_size: u32,
+    /// Free the model's memory after this long without work (0 = keep loaded).
+    pub unload_after_idle_secs: u64,
+
+    /// Language code for Google Speech-to-Text.
+    pub google_language: String,
+    /// Optional Google recognition model (e.g. `latest_long`); empty = default.
+    pub google_model: String,
+    /// Speech-to-Text API base URL.
+    pub google_endpoint: String,
+    /// Concurrent Google requests per account.
+    pub google_concurrency: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InsightsConfig {
@@ -357,6 +411,39 @@ impl Default for InsightsConfig {
     }
 }
 
+/// ivrit.ai whisper-large-v3-turbo (Hebrew), q8_0. Byte-identical to
+/// `whisper-quantize ggml-model.bin out.bin q8_0` (whisper.cpp 1.8.3) run on
+/// the official `ivrit-ai/whisper-large-v3-turbo-ggml` f16 file.
+pub const DEFAULT_MODEL_URL: &str = "https://huggingface.co/tagidu/ivrit-whisper-large-v3-turbo-ggml-quantized/resolve/main/ggml-ivrit-large-v3-turbo-q8_0.bin";
+pub const DEFAULT_MODEL_SHA256: &str = "123a936e686b06d45b52dc1790251a1418841352ca94079ae643d57893ffc9a6";
+pub const DEFAULT_MODEL_SIZE: u64 = 874_188_075;
+
+impl Default for TranscriptionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            kinds: vec!["voice".into()],
+            backlog_days: 30,
+            max_duration_secs: 30 * 60,
+            sync_timeout_secs: 90,
+            sync_max_messages: 5,
+            local_enabled: true,
+            model_url: DEFAULT_MODEL_URL.into(),
+            model_sha256: DEFAULT_MODEL_SHA256.into(),
+            model_size: DEFAULT_MODEL_SIZE,
+            model_path: None,
+            threads: 0,
+            language: "he".into(),
+            beam_size: 5,
+            unload_after_idle_secs: 900,
+            google_language: "he-IL".into(),
+            google_model: String::new(),
+            google_endpoint: "https://speech.googleapis.com".into(),
+            google_concurrency: 2,
+        }
+    }
+}
+
 impl Default for LoggingConfig {
     fn default() -> Self {
         Self {
@@ -479,6 +566,7 @@ impl Config {
         {
             bail!("insights.digest_default_chars must be >= 2000 and <= insights.digest_max_chars");
         }
+        self.transcription.validate()?;
         Ok(())
     }
 
@@ -538,6 +626,43 @@ impl Config {
             webhook_url,
             webhook_secret,
         })
+    }
+}
+
+impl TranscriptionConfig {
+    fn validate(&self) -> Result<()> {
+        if self.google_concurrency == 0 || self.beam_size == 0 {
+            bail!("transcription.google_concurrency and transcription.beam_size must be greater than zero");
+        }
+        if let Some(k) = self.kinds.iter().find(|k| !matches!(k.as_str(), "voice" | "audio")) {
+            bail!("transcription.kinds: unknown kind '{k}' (use \"voice\" and/or \"audio\")");
+        }
+        let sha = &self.model_sha256;
+        if !sha.is_empty() && (sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit())) {
+            bail!("transcription.model_sha256 must be 64 hex characters (or empty)");
+        }
+        for (name, u) in [("model_url", &self.model_url), ("google_endpoint", &self.google_endpoint)] {
+            let parsed = url::Url::parse(u).with_context(|| format!("transcription.{name} is not a valid URL"))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                bail!("transcription.{name} must be an http(s) URL");
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the local model lives.
+    pub fn model_file(&self, data_dir: &Path) -> PathBuf {
+        if let Some(p) = &self.model_path {
+            return p.clone();
+        }
+        let name = url::Url::parse(&self.model_url)
+            .ok()
+            .and_then(|u| u.path_segments().and_then(|mut s| s.next_back().map(str::to_string)))
+            .filter(|n| {
+                !n.is_empty() && !n.starts_with('.') && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+            .unwrap_or_else(|| "whisper-model.bin".into());
+        data_dir.join("models").join(name)
     }
 }
 
@@ -609,6 +734,31 @@ mod tests {
         assert_eq!(c.schedule.timezone, "Asia/Jerusalem");
         assert_eq!(c.whatsapp.read_marker_ttl_days, 30);
         c.validate_for_serve().unwrap();
+        assert_eq!(c.transcription.model_sha256, DEFAULT_MODEL_SHA256);
+        assert_eq!(c.transcription.model_url, DEFAULT_MODEL_URL);
+    }
+
+    #[test]
+    fn transcription_settings() {
+        let mut c = Config::default();
+        c.server.public_url = "https://wa.example.com".into();
+        c.validate_for_serve().unwrap();
+        assert_eq!(
+            c.transcription.model_file(Path::new("/var/lib/wamcp")),
+            Path::new("/var/lib/wamcp/models/ggml-ivrit-large-v3-turbo-q8_0.bin")
+        );
+        c.transcription.model_url = "https://example.com/weird/..%2Fescape".into();
+        assert_eq!(c.transcription.model_file(Path::new("/d")), Path::new("/d/models/whisper-model.bin"));
+        c.transcription.model_path = Some("/models/mine.bin".into());
+        assert_eq!(c.transcription.model_file(Path::new("/d")), Path::new("/models/mine.bin"));
+        c.transcription.kinds = vec!["video".into()];
+        assert!(c.validate_for_serve().is_err());
+        c.transcription.kinds = vec!["voice".into(), "audio".into()];
+        c.transcription.model_sha256 = "abc".into();
+        assert!(c.validate_for_serve().is_err());
+        c.transcription.model_sha256 = String::new();
+        c.transcription.google_endpoint = "ftp://x".into();
+        assert!(c.validate_for_serve().is_err());
     }
 
     #[test]

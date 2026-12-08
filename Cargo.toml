@@ -11,6 +11,12 @@ publish = false
 name = "whatsapp-mcp"
 path = "src/main.rs"
 
+[features]
+default = ["local-stt"]
+# Local speech-to-text for voice notes: whisper.cpp (via whisper-rs) and libopus,
+# both built from source (needs cmake, a C/C++ compiler and libclang at build time).
+local-stt = ["dep:whisper-rs", "dep:opus"]
+
 [dependencies]
 # WhatsApp: no default features so its bundled plain SQLite does not get linked;
 # SQLCipher comes from rusqlite's libsqlite3-sys feature below (shared by diesel).
@@ -62,6 +68,9 @@ qrcode = { version = "0.15", default-features = false, features = ["std", "svg"]
 rpassword = "7"
 tar = "0.4"
 chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
+ogg = "0.9"
+opus = { version = "0.4", optional = true }
+whisper-rs = { version = "0.16", optional = true, features = ["tracing_backend"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -46,7 +46,7 @@ pub fn neutralize(s: &str) -> String {
 }
 
 /// Attribute keys whose values are identifiers Claude needs verbatim.
-const STRUCTURAL_ATTRS: &[&str] = &["chat", "chat_jid", "jid", "contact", "message_id", "id", "field", "account"];
+const STRUCTURAL_ATTRS: &[&str] = &["chat", "chat_jid", "jid", "contact", "message_id", "id", "field", "account", "quoted_from"];
 
 /// A single-line, attribute-safe rendering of an untrusted short string
 /// (names, file names, captions in lists), with sensitive numbers redacted.

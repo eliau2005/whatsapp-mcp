@@ -1482,7 +1482,7 @@ mod tests {
     }
 
     #[test]
-    fn transcript_hook_is_used_when_the_column_exists() {
+    fn voice_notes_show_their_transcript_in_digests() {
         let (_d, db) = temp_db();
         db.with(|c| {
             let chat = "972599000001@s.whatsapp.net";
@@ -1490,7 +1490,7 @@ mod tests {
             let scope = ChatScope::new(true);
             let st = DigestState { a: "main".into(), f: 0, t: 200, c: Some(chat.into()), k: 'a', r: false, m: 200, pc: String::new(), ps: 0, pr: 0, n: 0 };
             assert!(build_digest(c, &st, 20_000, &scope, &TimeZone::UTC)?.text.contains("[voice 12s]"));
-            c.execute_batch("ALTER TABLE messages ADD COLUMN transcript TEXT; UPDATE messages SET transcript = 'call me back' WHERE id = 'V1';")?;
+            c.execute_batch("UPDATE messages SET transcript = 'call me back' WHERE id = 'V1';")?;
             assert!(build_digest(c, &st, 20_000, &scope, &TimeZone::UTC)?.text.contains("[voice 12s: call me back]"));
             Ok(())
         })

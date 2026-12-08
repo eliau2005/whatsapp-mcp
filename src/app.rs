@@ -19,6 +19,7 @@ use crate::db::Db;
 use crate::media::MediaStore;
 use crate::policy::Policy;
 use crate::ratelimit::Limiter;
+use crate::transcribe::Stt;
 use crate::wa::Wa;
 
 /// One linked WhatsApp account and everything private to it.
@@ -82,6 +83,8 @@ pub struct App {
     pub auth_ip_limiter: Limiter,
     pub auth_global_limiter: Limiter,
     pub started_at: i64,
+    /// Voice-note transcription (engines are server-level; jobs per account).
+    pub stt: Arc<Stt>,
 }
 
 /// Password hash + TOTP secret guarding the OAuth consent screen and dashboard.
@@ -110,7 +113,9 @@ impl App {
             ids: cfg.policy.redact_ids,
             phones: cfg.policy.redact_phone_numbers,
         });
+        let stt = Stt::new(cfg.clone(), server_db.clone());
         Self {
+            stt,
             cfg,
             server_db,
             accounts: RwLock::new(accounts),
@@ -182,6 +187,22 @@ impl App {
         self.server_db.call(|c| accounts::list(c)).await.unwrap_or_default()
     }
 
+    /// Start voice-note transcription: stop it at server shutdown, and one
+    /// worker per running account that ends with the account.
+    pub fn start_transcription(&self, shutdown: tokio_util::sync::CancellationToken) {
+        self.stt.stop_on(shutdown);
+        let tokens: Vec<_> = {
+            let runtimes = self.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+            self.all_accounts()
+                .into_iter()
+                .filter_map(|a| runtimes.get(&a.id).map(|r| (a, r.token())))
+                .collect()
+        };
+        for (acct, token) in tokens {
+            self.stt.spawn_worker(acct, token);
+        }
+    }
+
     /// Register a new account and start its WhatsApp client (unpaired).
     pub async fn add_account(&self, label: &str, actor: &str) -> Result<Arc<Account>> {
         let starter = self.starter.get().context("accounts cannot be added in this mode")?;
@@ -195,6 +216,7 @@ impl App {
                 return Err(e);
             }
         };
+        self.stt.spawn_worker(account.clone(), runtime.token());
         self.runtimes
             .lock()
             .unwrap_or_else(|e| e.into_inner())

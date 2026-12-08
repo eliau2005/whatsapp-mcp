@@ -561,6 +561,7 @@ mod tests {
             wire_chat_jid: None,
             wire_sender_jid: None,
             snippet: None,
+            ..Default::default()
         }
     }
 

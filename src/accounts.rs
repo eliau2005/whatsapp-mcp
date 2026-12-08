@@ -424,6 +424,11 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Cancelled when the account stops (server shutdown or removal).
+    pub fn token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
     /// Stop the account's WhatsApp client and wait (bounded) for it.
     pub async fn stop(self) {
         self.shutdown.cancel();

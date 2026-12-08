@@ -19,6 +19,7 @@ mod ratelimit;
 mod readsync;
 mod redact;
 mod schedule;
+mod transcribe;
 mod untrusted;
 mod wa;
 mod web;
@@ -356,6 +357,9 @@ async fn serve(config: Config) -> Result<()> {
 
     // Scheduled messages (every account).
     schedule::spawn(app.clone(), shutdown.clone());
+    // Voice-note transcription: one worker per account (accounts added later
+    // start theirs in `App::add_account`).
+    app.start_transcription(shutdown.clone());
 
     // Periodic limiter cleanup.
     {

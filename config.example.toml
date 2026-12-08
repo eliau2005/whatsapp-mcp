@@ -99,6 +99,35 @@ recovery_max_attempts = 3          # per message, then it stays "failed"
 recovery_offline_backoff_secs = 600  # pause the queue when the phone does not answer
 recovery_auto_max_age_days = 30    # new failures younger than this are queued automatically (0 = never)
 
+[transcription]
+# Voice notes are transcribed automatically once downloaded. Engine: Google
+# Speech-to-Text when an API key is set in the dashboard (/admin; stored
+# encrypted, never shown back), otherwise -- and as a fallback when Google
+# fails -- a local whisper.cpp model (ivrit.ai Hebrew), downloaded on first use.
+enabled = true
+kinds = ["voice"]                  # add "audio" for forwarded audio files (Ogg/Opus only)
+backlog_days = 30                  # older voice notes: dashboard "Transcribe backlog" or transcribe_voice
+max_duration_secs = 1800           # longer recordings are skipped
+sync_timeout_secs = 90             # transcribe_voice waits this long for small requests...
+sync_max_messages = 5              # ...of at most this many voice notes (larger ones are queued)
+# Local engine (whisper.cpp, CPU only; needs the `local-stt` build feature, on by default).
+local_enabled = true
+# ivrit.ai whisper-large-v3-turbo, q8_0 (874 MB; ~1.2-1.5 GB RAM while loaded). Checked
+# against size and SHA-256, written to <data_dir>/models/ via a .part file.
+model_url = "https://huggingface.co/tagidu/ivrit-whisper-large-v3-turbo-ggml-quantized/resolve/main/ggml-ivrit-large-v3-turbo-q8_0.bin"
+model_sha256 = "123a936e686b06d45b52dc1790251a1418841352ca94079ae643d57893ffc9a6"
+model_size = 874188075
+# model_path = "./data/models/my-model.bin"   # use a model file you provide instead
+threads = 0                        # 0 = CPU cores - 1 (max 8)
+language = "he"                    # or "auto" to detect the language per note
+beam_size = 5                      # 1 = greedy decoding (faster, slightly less accurate)
+unload_after_idle_secs = 900       # free the model's memory when idle (0 = keep loaded)
+# Google Speech-to-Text v1 (REST, API key).
+google_language = "he-IL"
+google_model = ""                  # e.g. "latest_long"; empty = Google's default
+google_endpoint = "https://speech.googleapis.com"
+google_concurrency = 2
+
 [webhook]
 # Slack/Discord/ntfy-compatible JSON POST on disconnects, logout, pairing, approvals.
 # url = "https://hooks.slack.com/services/..."

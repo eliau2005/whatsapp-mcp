@@ -2,6 +2,15 @@
 
 # ---- build ---------------------------------------------------------------
 FROM rust:1-bookworm AS build
+# cmake + clang/libclang: whisper.cpp and libopus are compiled from source
+# for local voice-note transcription (the default `local-stt` feature).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake clang libclang-dev \
+ && rm -rf /var/lib/apt/lists/*
+# Portable CPU code: GGML_NATIVE=OFF targets x86-64 with AVX2/FMA/F16C (any
+# server CPU of the last decade) instead of the build machine's CPU.
+ARG GGML_NATIVE=OFF
+ENV GGML_NATIVE=${GGML_NATIVE}
 WORKDIR /src
 
 # Build dependencies first so they are cached across source changes.
