@@ -106,7 +106,7 @@ Run it as an unprivileged user (e.g. a systemd unit with `User=whatsapp-mcp`, `D
 | Tool | What it does |
 |---|---|
 | `list_chats` | Chats by recency with unread counts and last-message preview, plus WhatsApp state (pinned, muted, archived), labels/tags and automatic categories; filter by name/number, unread, archived, `label` or `category`. |
-| `read_chat` | Messages of one chat (oldest first), paging with `before` / `after`. Reactions appear on the message they react to (`reactions: 👍×2 (Dana, me)`); edited messages are marked `(edited)` and deleted ones `(deleted by sender)`, with earlier text on request (`include_history`, `show_deleted`). |
+| `read_chat` | Messages of one chat (oldest first), paging back with the returned `cursor` (exact, never skips messages sharing a timestamp) or `before` / `after`. Reactions appear on the message they react to (`reactions: 👍×2 (Dana, me)`); edited messages are marked `(edited)` and deleted ones `(deleted by sender)`, with earlier text on request (`include_history`, `show_deleted`). |
 | `search_messages` | FTS5 full-text search (diacritics-insensitive, `prefix*`), optionally per chat and time range. |
 | `search_contacts` | Contacts and chats by name or phone number. Returns JIDs for the other tools. |
 | `prepare_send` | Step 1 of sending: checks the policy and **stages** a text or a file (base64 or URL, SSRF-protected) without sending it. Returns a preview (recipient name + number/JID, the full text or file details, the message being replied to) and a single-use `confirm_token` (valid `policy.send_confirmation_ttl_secs`, default 10 min, bound to the Claude connection and the account). |
@@ -124,6 +124,15 @@ Run it as an unprivileged user (e.g. a systemd unit with `User=whatsapp-mcp`, `D
 | `schedule_message` | Schedule a text (optionally a reply) for later: ISO 8601 with offset, a local `YYYY-MM-DD HH:MM` / `tomorrow 08:30` / `18:00` in `schedule.timezone` (default `Asia/Jerusalem`), or relative (`in 2h`, `in 1h 30m`). Returns a preview and an id. Unknown recipients are flagged at once: at the due time the message waits for your approval. |
 | `list_scheduled` | Scheduled messages and their status (`scheduled`, `sent`, `pending_approval`, `failed`, `missed`, `cancelled`, `interrupted`). |
 | `cancel_scheduled` | Cancel a scheduled message that has not been sent yet. |
+| `awaiting_reply` | "What's waiting for me?" in one call: chats where the other side wrote after your last message and has waited longer than `older_than` (default `1h`), longest wait first, with waiting time, number of their messages, unread state and an excerpt of their last message. Direct chats by default; `include_groups` adds groups where someone replied to one of your messages or @mentioned your number. Checks every account the connection can use unless `account` is given. |
+| `chat_stats` | Server-side statistics as a compact table: incoming/outgoing counts and your and their response times (median / avg / p90, measured at turn changes in direct chats, gaps over `max_gap` ignored), grouped by `chat` (top chats), `day`, `week`, `month`, `hour_of_day` or `weekday`; filters for chat, date range and direct/group. Buckets use `insights.timezone`. |
+| `chat_digest` | Large-volume reading: one chat or all chats in a date range, one line per message (`HH:MM sender: text`, markers such as `[image]`, `[voice 12s: transcript]`, `[reply to me: …]`), one untrusted block per chat, limited to a character budget per page (`insights.digest_default_chars`, max `insights.digest_max_chars`) with an opaque cursor to continue deterministically. |
+| `save_summary` | Store a summary Claude wrote (chat optional, period, title, text, tags) in the account's encrypted database, so later conversations can reuse it. Audited. |
+| `get_summaries` | Find stored summaries by chat, period overlap, tags or full-text query. Each is returned as untrusted data marked "summary written by Claude on <date> from WhatsApp content". The dashboard lists them read-only at `/admin/summaries`. |
+
+Times in the analysis tools (`awaiting_reply`, `chat_stats`, `chat_digest`) are shown in
+`insights.timezone`; their date arguments accept `YYYY-MM-DD[ HH:MM]` in that zone, ISO 8601, unix
+seconds or an age such as `7d`.
 
 Recipients can be given as `+15551234567`, `15551234567`, or a JID (`...@s.whatsapp.net`, `...@g.us`,
 `...@lid`).

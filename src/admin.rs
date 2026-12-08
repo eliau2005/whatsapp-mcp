@@ -61,6 +61,7 @@ pub fn routes() -> Router<SharedApp> {
         .route("/admin/allowlist", get(allowlist).post(allowlist_add))
         .route("/admin/allowlist/remove", post(allowlist_remove))
         .route("/admin/audit", get(audit))
+        .route("/admin/summaries", get(summaries))
         .route("/admin/clients", get(clients))
         .route("/admin/clients/{id}/revoke", post(revoke_client))
         .route("/admin/unread", get(unread))
@@ -180,7 +181,7 @@ fn no_account() -> Response {
 
 fn nav(csrf: &str) -> String {
     format!(
-        r#"<nav class=card><a href="/admin">Status</a><a href="/admin/accounts">Accounts</a><a href="/admin/groups">Groups</a><a href="/admin/exclusions">Exclusions</a><a href="/admin/approvals">Approvals</a><a href="/admin/allowlist">Allowlist</a><a href="/admin/unread">Unread</a><a href="/admin/scheduled">Scheduled</a><a href="/admin/labels">Labels</a><a href="/admin/audit">Audit log</a><a href="/admin/clients">Connected apps</a>
+        r#"<nav class=card><a href="/admin">Status</a><a href="/admin/accounts">Accounts</a><a href="/admin/groups">Groups</a><a href="/admin/exclusions">Exclusions</a><a href="/admin/approvals">Approvals</a><a href="/admin/allowlist">Allowlist</a><a href="/admin/unread">Unread</a><a href="/admin/scheduled">Scheduled</a><a href="/admin/labels">Labels</a><a href="/admin/summaries">Summaries</a><a href="/admin/audit">Audit log</a><a href="/admin/clients">Connected apps</a>
 <form class=inline method=post action="/admin/logout"><input type=hidden name=csrf value="{csrf}"><button class=secondary>Sign out</button></form></nav>"#
     )
 }
@@ -963,6 +964,55 @@ fn audit_rows(body: &mut String, rows: Vec<db::AuditRow>) {
             esc(r.detail.as_deref().unwrap_or("")),
         );
     }
+}
+
+/// Read-only list of the summaries Claude stored with `save_summary`.
+async fn summaries(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
+    let Some(acct) = selected_account(&app, &headers) else {
+        return no_account();
+    };
+    let Some(sess) = session(&app, &headers).await else {
+        return Redirect::to("/admin").into_response();
+    };
+    let rows = acct.db.call(|c| db::insights::recent_summaries(c, 200)).await.unwrap_or_default();
+    let mut body = nav(&esc(&sess.csrf));
+    body.push_str(&account_bar(&app, &acct, "/admin/summaries"));
+    let _ = write!(
+        body,
+        "<div class=card><h1>Summaries</h1><p class=muted>Summaries Claude wrote from WhatsApp content and stored with \
+         <code>save_summary</code> (latest 200, read-only). Claude finds them again with <code>get_summaries</code>.</p>"
+    );
+    if rows.is_empty() {
+        body.push_str("<p>No summaries stored yet.</p>");
+    } else {
+        body.push_str("<table><tr><th>Saved</th><th>Chat</th><th>Period</th><th>Tags</th><th>Summary</th><th>By</th></tr>");
+        for r in rows {
+            let period = match (r.period_from, r.period_to) {
+                (None, None) => String::new(),
+                (f, t) => format!(
+                    "{} – {}",
+                    f.map(fmt_ts).unwrap_or_default(),
+                    t.map(fmt_ts).unwrap_or_default()
+                ),
+            };
+            let _ = write!(
+                body,
+                "<tr><td>#{} {}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td><details><summary>{}</summary>\
+                 <pre style=\"white-space:pre-wrap\">{}</pre></details></td><td><code>{}</code></td></tr>",
+                r.id,
+                fmt_ts(r.created_at),
+                esc(r.chat_jid.as_deref().unwrap_or("(several chats)")),
+                esc(&period),
+                esc(&r.tags),
+                esc(&r.title),
+                esc(&r.body),
+                esc(&r.created_by),
+            );
+        }
+        body.push_str("</table>");
+    }
+    body.push_str("</div>");
+    page("Summaries", &body, None)
 }
 
 async fn clients(State(app): State<SharedApp>, headers: HeaderMap) -> Response {

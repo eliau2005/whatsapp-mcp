@@ -25,6 +25,7 @@ pub struct Config {
     pub webhook: WebhookConfig,
     pub logging: LoggingConfig,
     pub schedule: ScheduleConfig,
+    pub insights: InsightsConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +198,19 @@ pub struct WebhookConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct InsightsConfig {
+    /// IANA time zone for the analysis tools (`awaiting_reply`, `chat_stats`,
+    /// `chat_digest`): local times, day/week/hour buckets and dates without a
+    /// time zone in tool arguments. E.g. `Asia/Jerusalem`.
+    pub timezone: String,
+    /// Default character budget of one `chat_digest` page.
+    pub digest_default_chars: usize,
+    /// Largest `max_chars` a `chat_digest` call may ask for.
+    pub digest_max_chars: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct LoggingConfig {
     /// `tracing` env-filter directive, e.g. `info` or `info,whatsapp_rust=warn`.
     pub level: String,
@@ -333,6 +347,16 @@ impl Default for WebhookConfig {
     }
 }
 
+impl Default for InsightsConfig {
+    fn default() -> Self {
+        Self {
+            timezone: "Asia/Jerusalem".into(),
+            digest_default_chars: 20_000,
+            digest_max_chars: 80_000,
+        }
+    }
+}
+
 impl Default for LoggingConfig {
     fn default() -> Self {
         Self {
@@ -446,6 +470,14 @@ impl Config {
         }
         if self.media.recovery_interval_secs == 0 || self.media.recovery_max_attempts == 0 {
             bail!("media.recovery_interval_secs and media.recovery_max_attempts must be greater than zero");
+        }
+        if jiff::tz::TimeZone::get(&self.insights.timezone).is_err() {
+            bail!("insights.timezone '{}' is not a known IANA time zone (e.g. Asia/Jerusalem, UTC)", self.insights.timezone);
+        }
+        if self.insights.digest_default_chars < 2_000
+            || self.insights.digest_max_chars < self.insights.digest_default_chars
+        {
+            bail!("insights.digest_default_chars must be >= 2000 and <= insights.digest_max_chars");
         }
         Ok(())
     }

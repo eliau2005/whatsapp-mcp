@@ -115,6 +115,13 @@ grace_secs = 3600
 poll_secs = 15                     # how often due messages are checked
 max_days_ahead = 365
 max_pending = 200                  # scheduled messages waiting, per account
+[insights]
+# Time zone of the analysis tools (awaiting_reply, chat_stats, chat_digest):
+# local times, day/week/hour-of-day buckets, and dates given without a zone.
+timezone = "Asia/Jerusalem"        # IANA name, e.g. "UTC"
+# Character budget of one chat_digest page (Claude can ask for up to the max).
+digest_default_chars = 20000
+digest_max_chars = 80000
 
 [logging]
 level = "info,whatsapp_rust=warn,wacore=warn"

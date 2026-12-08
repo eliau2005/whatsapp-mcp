@@ -388,7 +388,8 @@ pub struct PurgeReport {
 
 /// Delete everything stored for `jid` (all identities): messages (and their
 /// FTS rows, reactions, edit history, deferred edits), chat summary, contact,
-/// group access, labels, read state; parked, staged and scheduled sends.
+/// group access, labels, read state, stored summaries; parked, staged and
+/// scheduled sends.
 /// Files go to `media_trash` for [`sweep_trash`].
 pub fn purge_chat_data(conn: &Connection, jid: &str) -> Result<PurgeReport> {
     let ids = identities(conn, jid)?;
@@ -419,7 +420,7 @@ pub fn purge_chat_data(conn: &Connection, jid: &str) -> Result<PurgeReport> {
             conn.execute("DELETE FROM contacts WHERE jid = ?1", params![j])?
         };
         conn.execute("DELETE FROM group_access WHERE jid = ?1", params![j])?;
-        for table in ["reactions", "message_versions", "pending_mutations", "chat_labels", "read_markers", "chat_read_state"] {
+        for table in ["reactions", "message_versions", "pending_mutations", "chat_labels", "read_markers", "chat_read_state", "summaries"] {
             conn.execute(&format!("DELETE FROM {table} WHERE chat_jid = ?1"), params![j])?;
         }
         // Scheduled messages not sent yet: cancelled, their text dropped.
