@@ -445,6 +445,13 @@ const MIGRATIONS: &[&str] = &[
     END;
     INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
     "#,
+    r#"
+    -- lid merge indexes
+    -- Merging a LID identity into its phone number (record_lid_mapping, also
+    -- run for every known mapping after an upgrade) must not scan all messages.
+    CREATE INDEX messages_quoted_sender ON messages(quoted_sender_jid) WHERE quoted_sender_jid IS NOT NULL;
+    CREATE INDEX reactions_reactor ON reactions(reactor_jid);
+    "#,
 ];
 
 /// Schema of the server registry database (`server.db`): accounts, OAuth,
@@ -4488,6 +4495,60 @@ mod tests {
             upsert_wa_label(c, "7", None, None, None, true)?;
             assert_eq!(list_labels(c, false)?.len(), 1);
             assert_eq!(list_labels(c, true)?.len(), 2);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn lid_merge_uses_indexes() {
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            for sql in [
+                "UPDATE messages SET quoted_sender_jid = ?2 WHERE quoted_sender_jid = ?1",
+                "UPDATE OR IGNORE messages SET chat_jid = ?2 WHERE chat_jid = ?1",
+                "UPDATE messages SET sender_jid = ?2 WHERE sender_jid = ?1",
+                "UPDATE OR IGNORE reactions SET reactor_jid = ?2 WHERE reactor_jid = ?1",
+            ] {
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let plan: Vec<String> = stmt.query_map(["a@lid", "b@s.whatsapp.net"], |r| r.get(3))?.collect::<rusqlite::Result<_>>()?;
+                assert!(plan.iter().all(|p| !p.starts_with("SCAN")), "{sql}: {plan:?}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Ad-hoc: upgrade-time name backfill on a production-sized database.
+    #[test]
+    #[ignore]
+    fn backfill_names_timing() {
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            let tx = c.transaction()?;
+            for i in 0..45_000 {
+                let chat = format!("97250{:07}@s.whatsapp.net", i % 1000);
+                let mut m = msg(&chat, &format!("M{i}"), &"some words ".repeat(20), i as i64, false);
+                m.raw = Some(vec![7; 1500]);
+                insert_message(&tx, &m)?;
+            }
+            for i in 0..3000 {
+                upsert_contact(&tx, &ContactUpdate {
+                    jid: format!("97252{:07}@s.whatsapp.net", i),
+                    phone: Some(format!("97252{:07}", i)),
+                    lid: Some(format!("1{:014}", i)),
+                    ..Default::default()
+                })?;
+            }
+            tx.execute("DELETE FROM lid_map", [])?;
+            tx.execute("DELETE FROM kv WHERE k = 'names_backfill_version'", [])?;
+            tx.commit()?;
+            if std::env::var("NO_INDEX").is_ok() {
+                c.execute_batch("DROP INDEX messages_quoted_sender; DROP INDEX reactions_reactor;")?;
+            }
+            let t = std::time::Instant::now();
+            let n = backfill_names(c)?;
+            eprintln!("backfill_names: {n} changes in {:?}", t.elapsed());
             Ok(())
         })
         .unwrap();
