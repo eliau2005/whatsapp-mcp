@@ -62,12 +62,18 @@ async fn check_token(State(s): State<ControlState>, req: Request, next: Next) ->
     next.run(req).await
 }
 
-async fn status(State(s): State<ControlState>) -> Json<WaStatus> {
-    Json(s.app.wa.status())
+async fn status(State(s): State<ControlState>) -> Response {
+    match s.app.default_account() {
+        Some(a) => Json(a.wa.status()).into_response(),
+        None => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "no account" }))).into_response(),
+    }
 }
 
 async fn pair_qr(State(s): State<ControlState>) -> Response {
-    match s.app.wa.start_qr_pairing().await {
+    let Some(acct) = s.app.default_account() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "no account" }))).into_response();
+    };
+    match acct.wa.start_qr_pairing().await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e.to_string() }))).into_response(),
     }
@@ -79,7 +85,10 @@ struct PairCode {
 }
 
 async fn pair_code(State(s): State<ControlState>, Json(p): Json<PairCode>) -> Response {
-    match s.app.wa.start_code_pairing(&p.phone).await {
+    let Some(acct) = s.app.default_account() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "no account" }))).into_response();
+    };
+    match acct.wa.start_code_pairing(&p.phone).await {
         Ok(code) => Json(json!({ "code": code })).into_response(),
         Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e.to_string() }))).into_response(),
     }

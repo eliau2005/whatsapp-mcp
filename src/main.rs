@@ -261,20 +261,16 @@ async fn serve(config: Config) -> Result<()> {
     )
     .await?;
     let policy = Arc::new(policy::Policy::new(config.clone(), db.clone(), wa.clone(), media.clone(), webhook.clone()));
-    let (http_limiter, auth_ip_limiter, auth_global_limiter) = App::limiters(&config);
-    let app = Arc::new(App {
-        cfg: config.clone(),
-        db,
-        wa,
+    let account = Arc::new(app::Account {
+        id: "main".into(),
+        label: "main".into(),
+        db: db.clone(),
         media,
+        wa,
         policy,
-        keys,
-        admin,
-        http_limiter,
-        auth_ip_limiter,
-        auth_global_limiter,
-        started_at: db::now(),
     });
+    // Single-account layout: server-level state shares the account database.
+    let app = Arc::new(App::new(config.clone(), db, vec![account], keys, admin, db::now()));
 
     // Periodic limiter cleanup.
     {

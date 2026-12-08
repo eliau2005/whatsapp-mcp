@@ -135,9 +135,22 @@ struct HealthQuery {
 }
 
 async fn health(State(app): State<SharedApp>, Query(q): Query<HealthQuery>) -> Response {
-    let db_ok = app.db.ping().await.is_ok();
-    let wa = app.wa.status();
-    let connected = wa.state == crate::wa::ConnState::Connected;
+    let mut db_ok = app.server_db.ping().await.is_ok();
+    let mut all_connected = true;
+    let mut accounts = Vec::new();
+    for a in app.all_accounts() {
+        db_ok &= a.db.ping().await.is_ok();
+        let wa = a.wa.status();
+        all_connected &= wa.state == crate::wa::ConnState::Connected;
+        accounts.push(json!({
+            "id": a.id,
+            "state": wa.state,
+            "last_connected_at": wa.last_connected_at,
+            "last_disconnected_at": wa.last_disconnected_at,
+            "reconnect_attempt": wa.reconnect_attempt,
+        }));
+    }
+    let connected = all_connected && !accounts.is_empty();
     let strict = q.require_connected.is_some_and(|v| v != "0" && v != "false");
     let healthy = db_ok && (!strict || connected);
     let body = json!({
@@ -145,12 +158,9 @@ async fn health(State(app): State<SharedApp>, Query(q): Query<HealthQuery>) -> R
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": db::now() - app.started_at,
         "database": if db_ok { "ok" } else { "error" },
-        "whatsapp": {
-            "state": wa.state,
-            "last_connected_at": wa.last_connected_at,
-            "last_disconnected_at": wa.last_disconnected_at,
-            "reconnect_attempt": wa.reconnect_attempt,
-        },
+        // First account, for clients of the single-account format.
+        "whatsapp": accounts.first().cloned().unwrap_or(serde_json::Value::Null),
+        "accounts": accounts,
     });
     let status = if healthy { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
     let mut resp = (status, axum::Json(body)).into_response();
@@ -165,10 +175,13 @@ struct MediaQuery {
 }
 
 async fn media(State(app): State<SharedApp>, Path(rowid): Path<i64>, Query(q): Query<MediaQuery>) -> Response {
-    if !app.media.verify_url(rowid, q.exp, &q.sig) {
+    let Some(acct) = app.default_account() else {
+        return (StatusCode::NOT_FOUND, "not found\n").into_response();
+    };
+    if !acct.media.verify_url(rowid, q.exp, &q.sig) {
         return (StatusCode::FORBIDDEN, "link invalid or expired\n").into_response();
     }
-    let row = app
+    let row = acct
         .db
         .call(move |c| {
             Ok(c.query_row(
@@ -189,10 +202,10 @@ async fn media(State(app): State<SharedApp>, Path(rowid): Path<i64>, Query(q): Q
     let Ok((Some(path), mime, name, kind, chat)) = row else {
         return (StatusCode::NOT_FOUND, "not found\n").into_response();
     };
-    if crate::ident::is_group(&chat) && !crate::policy::groups_enabled(&app.db, &app.cfg).await {
+    if crate::ident::is_group(&chat) && !crate::policy::groups_enabled(&acct.db, &app.cfg).await {
         return (StatusCode::FORBIDDEN, "access to group chats is switched off\n").into_response();
     }
-    let data = match app.media.get(&path).await {
+    let data = match acct.media.get(&path).await {
         Ok(d) => d,
         Err(e) => {
             tracing::error!(error = %e, "reading media");

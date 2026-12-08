@@ -20,6 +20,12 @@ const PASSWORD: &str = "correct horse battery staple";
 const BASE: &str = "https://wa.example.com";
 const REDIRECT: &str = "https://claude.ai/api/mcp/auth_callback";
 
+impl Harness {
+    fn acct(&self) -> Arc<crate::app::Account> {
+        self.app.default_account().expect("test account")
+    }
+}
+
 struct Harness {
     _dir: tempfile::TempDir,
     app: SharedApp,
@@ -62,20 +68,16 @@ async fn harness_with(tweak: impl FnOnce(&mut Config)) -> Harness {
         .with_account_name("admin")
         .build()
         .unwrap();
-    let (http_limiter, auth_ip_limiter, auth_global_limiter) = App::limiters(&cfg);
-    let app = Arc::new(App {
-        cfg,
-        db,
-        wa,
+    let account = Arc::new(crate::app::Account {
+        id: "main".into(),
+        label: "main".into(),
+        db: db.clone(),
         media,
+        wa,
         policy,
-        keys,
-        admin: AdminCredentials { password_hash: Some(hash), totp: Some(totp) },
-        http_limiter,
-        auth_ip_limiter,
-        auth_global_limiter,
-        started_at: db::now(),
     });
+    let admin = AdminCredentials { password_hash: Some(hash), totp: Some(totp) };
+    let app = Arc::new(App::new(cfg, db, vec![account], keys, admin, db::now()));
     let router = crate::web::router(app.clone(), shutdown.clone());
     Harness { _dir: dir, app, router, _shutdown: shutdown }
 }
@@ -175,7 +177,7 @@ async fn obtain_tokens(h: &Harness) -> (String, Value) {
 
     // Fresh code (next TOTP step is not available in a test, so authorize again with the
     // replay counter reset) to complete the happy path.
-    h.app.db.call(|c| db::kv_set(c, "totp_last_step", "0")).await.unwrap();
+    h.app.server_db.call(|c| db::kv_set(c, "totp_last_step", "0")).await.unwrap();
     let (_, headers, _) = send(&h.router, form("/authorize", &[("req", &req_blob), ("sig", &sig), ("password", PASSWORD), ("totp", &code_now), ("action", "approve")])).await;
     let loc = url::Url::parse(headers.get(header::LOCATION).unwrap().to_str().unwrap()).unwrap();
     let code = loc.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
@@ -300,7 +302,7 @@ async fn oauth_flow_mcp_tools_and_policies() {
     assert!(err || text.contains("not found") || text.contains("disabled") || text.contains("Unknown"), "{text}");
 
     // Seed a direct chat with a hostile message, and a group chat.
-    h.app.db.call(|c| {
+    h.acct().db.call(|c| {
         db::insert_message(c, &db::NewMessage {
             chat_jid: "15550001111@s.whatsapp.net".into(), id: "M1".into(),
             sender_jid: Some("15550001111@s.whatsapp.net".into()), sender_name: Some("Mallory".into()),
@@ -329,7 +331,7 @@ async fn oauth_flow_mcp_tools_and_policies() {
     assert!(text.contains("120363000000000001@g.us"));
 
     // Switch group access off: groups disappear and cannot be read or messaged.
-    h.app.db.call(|c| crate::policy::set_groups_enabled_sync(c, false, "test")).await.unwrap();
+    h.acct().db.call(|c| crate::policy::set_groups_enabled_sync(c, false, "test")).await.unwrap();
     let (_, text) = call_tool(&h.router, &access, &session, "list_chats", json!({})).await;
     assert!(!text.contains("@g.us"), "{text}");
     let (_, text) = call_tool(&h.router, &access, &session, "search_messages", json!({"query": "lunch"})).await;
@@ -338,7 +340,7 @@ async fn oauth_flow_mcp_tools_and_policies() {
     assert!(err && text.contains("switched off"), "{text}");
     let (err, text) = call_tool(&h.router, &access, &session, "send_message", json!({"to": "120363000000000001@g.us", "text": "hi"})).await;
     assert!(err && text.contains("switched off"), "{text}");
-    h.app.db.call(|c| crate::policy::set_groups_enabled_sync(c, true, "test")).await.unwrap();
+    h.acct().db.call(|c| crate::policy::set_groups_enabled_sync(c, true, "test")).await.unwrap();
     let (err, _) = call_tool(&h.router, &access, &session, "read_chat", json!({"chat": "120363000000000001@g.us"})).await;
     assert!(!err);
 
@@ -349,17 +351,17 @@ async fn oauth_flow_mcp_tools_and_policies() {
     // Known number: allowed by policy, but WhatsApp is not linked in this test.
     let (err, text) = call_tool(&h.router, &access, &session, "send_message", json!({"to": "+15550001111", "text": "hello"})).await;
     assert!(err && text.contains("not linked"), "{text}");
-    let audit = h.app.db.call(|c| db::recent_audit(c, 50)).await.unwrap();
+    let audit = h.acct().db.call(|c| db::recent_audit(c, 50)).await.unwrap();
     let statuses: Vec<_> = audit.iter().filter(|a| a.action == "send_text").map(|a| a.status.as_str()).collect();
     assert!(statuses.contains(&"pending_approval") && statuses.contains(&"failed") && statuses.contains(&"blocked_groups_disabled"), "{statuses:?}");
     assert!(audit.iter().all(|a| a.action != "send_text" || a.actor == format!("oauth:{client_id}")));
-    let pending = h.app.db.call(|c| db::list_pending(c, true, 10)).await.unwrap();
+    let pending = h.acct().db.call(|c| db::list_pending(c, true, 10)).await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].target_jid, "447700900123@s.whatsapp.net");
 
     // Allowlisting makes the number known.
-    h.app.db.call(|c| db::allowlist_add(c, "447700900123@s.whatsapp.net", None, "test")).await.unwrap();
-    assert!(h.app.policy.is_known("447700900123@s.whatsapp.net").await.unwrap());
+    h.acct().db.call(|c| db::allowlist_add(c, "447700900123@s.whatsapp.net", None, "test")).await.unwrap();
+    assert!(h.acct().policy.is_known("447700900123@s.whatsapp.net").await.unwrap());
 
     // Bad input is reported as a tool error, not a protocol error.
     let (err, text) = call_tool(&h.router, &access, &session, "send_file", json!({"to": "+15550001111"})).await;
@@ -389,7 +391,7 @@ async fn admin_requires_login_and_csrf() {
     // State-changing endpoints without a session bounce to login.
     let (status, _, _) = send(&h.router, form("/admin/groups", &[("csrf", "x"), ("enabled", "0")])).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert!(crate::policy::groups_enabled(&h.app.db, &h.app.cfg).await);
+    assert!(crate::policy::groups_enabled(&h.acct().db, &h.app.cfg).await);
 
     let code = current_totp(&h.app);
     let (status, headers, _) = send(&h.router, form("/admin/login", &[("password", PASSWORD), ("totp", &code)])).await;
@@ -412,7 +414,7 @@ async fn admin_requires_login_and_csrf() {
     req.headers_mut().insert(header::COOKIE, cookie.parse().unwrap());
     let (status, _, _) = send(&h.router, req).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert!(!crate::policy::groups_enabled(&h.app.db, &h.app.cfg).await);
+    assert!(!crate::policy::groups_enabled(&h.acct().db, &h.app.cfg).await);
 }
 
 #[tokio::test]

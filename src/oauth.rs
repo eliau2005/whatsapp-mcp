@@ -106,7 +106,7 @@ pub async fn verify_admin(app: &App, ip: &str, password: &str, code: &str) -> Re
     let totp_ok = match matched_step {
         Some(s) if password_ok => {
             // Replay protection: each time step can be used once.
-            app.db
+            app.server_db
                 .call(move |c| {
                     let last: u64 = db::kv_get(c, "totp_last_step")?
                         .and_then(|v| v.parse().ok())
@@ -226,7 +226,7 @@ pub async fn register(State(app): State<SharedApp>, Json(req): Json<RegisterRequ
     let issued = now();
     let (cid, m2, n2) = (client_id.clone(), method.clone(), name.clone());
     let stored = app
-        .db
+        .server_db
         .call(move |c| {
             c.execute(
                 "INSERT INTO oauth_clients (client_id, secret_hash, client_name, redirect_uris, auth_method, created_at)
@@ -269,7 +269,7 @@ struct Client {
 
 async fn load_client(app: &App, client_id: &str) -> Option<Client> {
     let id = client_id.to_string();
-    app.db
+    app.server_db
         .call(move |c| {
             Ok(c.query_row(
                 "SELECT client_id, secret_hash, client_name, redirect_uris FROM oauth_clients WHERE client_id = ?1",
@@ -476,7 +476,7 @@ pub async fn authorize_post(
     let r = req.clone();
     let ip_s = ip.0.clone();
     let stored = app
-        .db
+        .server_db
         .call(move |c| {
             c.execute(
                 "INSERT INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, scope, resource, expires_at)
@@ -582,7 +582,7 @@ pub async fn token(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Fo
             };
             let redirect_uri = f.redirect_uri.clone();
             let client_id = client.client_id.clone();
-            app.db
+            app.server_db
                 .call(move |c| {
                     let tx = c.transaction()?;
                     let hash = token_hash(&code);
@@ -629,7 +629,7 @@ pub async fn token(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Fo
             };
             let client_id = client.client_id.clone();
             let requested_resource = f.resource.clone();
-            app.db
+            app.server_db
                 .call(move |c| {
                     let tx = c.transaction()?;
                     let hash = token_hash(&rt);
@@ -700,7 +700,7 @@ pub async fn revoke(State(app): State<SharedApp>, headers: HeaderMap, Form(f): F
     let hash = token_hash(&f.token);
     let cid = client.client_id;
     let _ = app
-        .db
+        .server_db
         .call(move |c| {
             // Revoking either token of a grant ends the whole grant.
             let family: Option<String> = c
@@ -751,7 +751,7 @@ pub async fn require_bearer(State(app): State<SharedApp>, mut req: Request, next
     let hash = token_hash(&token);
     let base = app.cfg.server.public_url.clone();
     let found = app
-        .db
+        .server_db
         .call(move |c| {
             Ok(c.query_row(
                 "SELECT client_id, resource FROM oauth_tokens

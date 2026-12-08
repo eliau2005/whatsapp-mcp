@@ -62,7 +62,7 @@ fn cookie_value(headers: &HeaderMap) -> Option<String> {
 async fn session(app: &App, headers: &HeaderMap) -> Option<Session> {
     let token = cookie_value(headers)?;
     let hash = token_hash(&token);
-    app.db
+    app.server_db
         .call(move |c| {
             use rusqlite::OptionalExtension;
             Ok(c.query_row(
@@ -87,6 +87,10 @@ async fn authorized(app: &App, headers: &HeaderMap, csrf: &str) -> Result<Sessio
         return Err((StatusCode::FORBIDDEN, "invalid CSRF token").into_response());
     }
     Ok(s)
+}
+
+fn no_account() -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, "no WhatsApp account is configured").into_response()
 }
 
 fn nav(csrf: &str) -> String {
@@ -124,7 +128,7 @@ async fn login(State(app): State<SharedApp>, Extension(ip): Extension<ClientIp>,
     let ttl = app.cfg.auth.admin_session_ttl_secs as i64;
     let ip_s = ip.0.clone();
     let _ = app
-        .db
+        .server_db
         .call(move |c| {
             c.execute("DELETE FROM admin_sessions WHERE expires_at <= ?1", params![now()])?;
             c.execute(
@@ -155,7 +159,7 @@ async fn logout(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<
     {
         let hash = token_hash(&tok);
         let _ = app
-            .db
+            .server_db
             .call(move |c| Ok(c.execute("DELETE FROM admin_sessions WHERE id_hash = ?1", params![hash])?))
             .await;
     }
@@ -178,10 +182,13 @@ fn qr_svg(code: &str) -> Option<String> {
 }
 
 async fn status_json(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
     if session(&app, &headers).await.is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let s = app.wa.status();
+    let s = acct.wa.status();
     let mut v = serde_json::to_value(&s).unwrap_or_default();
     if let Some(qr) = s.qr.as_deref() {
         v["qr_svg"] = json!(qr_svg(qr));
@@ -204,12 +211,15 @@ poll();setInterval(poll,2000);
 "#;
 
 async fn dashboard(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
     let Some(sess) = session(&app, &headers).await else {
         return login_page(None);
     };
-    let s = app.wa.status();
+    let s = acct.wa.status();
     let cfg = app.cfg.clone();
-    let (stats, groups_on, pending) = match app
+    let (stats, groups_on, pending) = match acct
         .db
         .call(move |c| {
             Ok((
@@ -282,10 +292,13 @@ async fn dashboard(State(app): State<SharedApp>, headers: HeaderMap) -> Response
 }
 
 async fn pair_qr(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
     if let Err(r) = authorized(&app, &headers, &f.csrf).await {
         return r;
     }
-    if let Err(e) = app.wa.start_qr_pairing().await {
+    if let Err(e) = acct.wa.start_qr_pairing().await {
         return message_page(&f.csrf, "Pairing", &e.to_string(), false);
     }
     Redirect::to("/admin").into_response()
@@ -298,20 +311,26 @@ struct PairCodeForm {
 }
 
 async fn pair_code(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<PairCodeForm>) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
     if let Err(r) = authorized(&app, &headers, &f.csrf).await {
         return r;
     }
-    match app.wa.start_code_pairing(&f.phone).await {
+    match acct.wa.start_code_pairing(&f.phone).await {
         Ok(_) => Redirect::to("/admin").into_response(),
         Err(e) => message_page(&f.csrf, "Pairing", &e.to_string(), false),
     }
 }
 
 async fn reconnect(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
     if let Err(r) = authorized(&app, &headers, &f.csrf).await {
         return r;
     }
-    app.wa.reconnect();
+    acct.wa.reconnect();
     Redirect::to("/admin").into_response()
 }
 
@@ -322,14 +341,17 @@ struct UnlinkForm {
 }
 
 async fn unlink(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<UnlinkForm>) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
     if let Err(r) = authorized(&app, &headers, &f.csrf).await {
         return r;
     }
     if f.confirm.trim() != "UNLINK" {
         return message_page(&f.csrf, "Unlink", "Type UNLINK to confirm.", false);
     }
-    let result = app.wa.unlink().await;
-    let _ = app
+    let result = acct.wa.unlink().await;
+    let _ = acct
         .db
         .call(move |c| db::audit(c, "admin", "unlink_device", None, None, "ok", &json!({})))
         .await;
@@ -346,11 +368,14 @@ struct GroupsForm {
 }
 
 async fn set_groups(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<GroupsForm>) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
     if let Err(r) = authorized(&app, &headers, &f.csrf).await {
         return r;
     }
     let enabled = f.enabled == "1";
-    match app
+    match acct
         .db
         .call(move |c| policy::set_groups_enabled_sync(c, enabled, "admin"))
         .await
@@ -375,10 +400,13 @@ fn message_page(csrf: &str, title: &str, msg: &str, ok: bool) -> Response {
 }
 
 async fn approvals(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
     let Some(sess) = session(&app, &headers).await else {
         return Redirect::to("/admin").into_response();
     };
-    let rows = app.db.call(|c| db::list_pending(c, false, 100)).await.unwrap_or_default();
+    let rows = acct.db.call(|c| db::list_pending(c, false, 100)).await.unwrap_or_default();
     let csrf = esc(&sess.csrf);
     let mut body = nav(&csrf);
     body.push_str("<div class=card><h1>Approvals</h1><p class=muted>Messages Claude tried to send to numbers that never appeared in your WhatsApp history and are not allowlisted. Approving sends the message immediately.</p>");
@@ -435,6 +463,9 @@ async fn decide(
     Path((id, decision)): Path<(String, String)>,
     Form(f): Form<DecideForm>,
 ) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
     if let Err(r) = authorized(&app, &headers, &f.csrf).await {
         return r;
     }
@@ -442,16 +473,16 @@ async fn decide(
         "approve" => {
             if f.allowlist.is_some() {
                 let id2 = id.clone();
-                if let Ok(Some(p)) = app.db.call(move |c| db::get_pending(c, &id2)).await {
-                    let _ = app
+                if let Ok(Some(p)) = acct.db.call(move |c| db::get_pending(c, &id2)).await {
+                    let _ = acct
                         .db
                         .call(move |c| db::allowlist_add(c, &p.target_jid, Some("approved send"), "admin"))
                         .await;
                 }
             }
-            app.policy.approve(&id, "admin").await.map(|s| format!("Sent (message id {}).", s.message_id))
+            acct.policy.approve(&id, "admin").await.map(|s| format!("Sent (message id {}).", s.message_id))
         }
-        "reject" => app.policy.reject(&id, "admin").await.map(|_| "Rejected.".to_string()),
+        "reject" => acct.policy.reject(&id, "admin").await.map(|_| "Rejected.".to_string()),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     match result {
@@ -461,10 +492,13 @@ async fn decide(
 }
 
 async fn allowlist(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
     let Some(sess) = session(&app, &headers).await else {
         return Redirect::to("/admin").into_response();
     };
-    let rows = app.db.call(|c| db::allowlist_list(c)).await.unwrap_or_default();
+    let rows = acct.db.call(|c| db::allowlist_list(c)).await.unwrap_or_default();
     let csrf = esc(&sess.csrf);
     let mut body = nav(&csrf);
     let _ = write!(
@@ -496,6 +530,9 @@ struct AllowForm {
 }
 
 async fn allowlist_add(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<AllowForm>) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
     if let Err(r) = authorized(&app, &headers, &f.csrf).await {
         return r;
     }
@@ -504,7 +541,7 @@ async fn allowlist_add(State(app): State<SharedApp>, headers: HeaderMap, Form(f)
         Err(e) => return message_page(&f.csrf, "Allowlist", &e.to_string(), false),
     };
     let note = f.note.filter(|n| !n.trim().is_empty());
-    let _ = app
+    let _ = acct
         .db
         .call(move |c| {
             db::allowlist_add(c, &jid, note.as_deref(), "admin")?;
@@ -515,11 +552,14 @@ async fn allowlist_add(State(app): State<SharedApp>, headers: HeaderMap, Form(f)
 }
 
 async fn allowlist_remove(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<AllowForm>) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
     if let Err(r) = authorized(&app, &headers, &f.csrf).await {
         return r;
     }
     let jid = f.jid.clone();
-    let _ = app
+    let _ = acct
         .db
         .call(move |c| {
             db::allowlist_remove(c, &jid)?;
@@ -530,10 +570,13 @@ async fn allowlist_remove(State(app): State<SharedApp>, headers: HeaderMap, Form
 }
 
 async fn audit(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
     let Some(sess) = session(&app, &headers).await else {
         return Redirect::to("/admin").into_response();
     };
-    let rows = app.db.call(|c| db::recent_audit(c, 300)).await.unwrap_or_default();
+    let rows = acct.db.call(|c| db::recent_audit(c, 300)).await.unwrap_or_default();
     let mut body = nav(&esc(&sess.csrf));
     body.push_str("<div class=card><h1>Audit log</h1><p class=muted>Latest 300 entries. Every outgoing message attempt is recorded here.</p><table><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Status</th><th>Detail</th></tr>");
     for r in rows {
@@ -557,7 +600,7 @@ async fn clients(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
         return Redirect::to("/admin").into_response();
     };
     let rows = app
-        .db
+        .server_db
         .call(|c| {
             let mut stmt = c.prepare(
                 "SELECT cl.client_id, cl.client_name, cl.created_at, cl.last_used_at,
@@ -606,7 +649,7 @@ async fn revoke_client(
         return r;
     }
     let _ = app
-        .db
+        .server_db
         .call(move |c| {
             c.execute("UPDATE oauth_tokens SET revoked = 1 WHERE client_id = ?1", params![id])?;
             c.execute("DELETE FROM oauth_clients WHERE client_id = ?1", params![id])?;
