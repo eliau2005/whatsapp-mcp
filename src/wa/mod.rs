@@ -3,6 +3,7 @@
 //! persistence of every incoming/outgoing message (plus eager media download).
 
 pub mod convert;
+pub mod recovery;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -11,10 +12,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use whatsapp_rust::ConnectAdmission;
-use whatsapp_rust::download::DownloadLimits;
+use whatsapp_rust::download::{DownloadLimits, DownloadParams};
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::store::{SqliteDatabase, SqliteDatabaseConfig};
@@ -27,6 +28,7 @@ use crate::db::{self, Db, NewMessage};
 use crate::media::MediaStore;
 use crate::webhook::Webhook;
 use convert::Extracted;
+use recovery::{Mode, queue_decision};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,6 +131,10 @@ struct Inner {
     group_fetch: StdMutex<HashSet<String>>,
     media_inflight: StdMutex<HashSet<i64>>,
     lid_backfill_running: AtomicBool,
+    /// Spacing / daily cap of re-upload requests to the phone.
+    reupload_limiter: StdMutex<recovery::Limiter>,
+    /// Wakes the recovery queue when something was queued.
+    recovery_wake: Notify,
 }
 
 /// Raw event handler: runs inline on the dispatch path, so we only enqueue
@@ -202,6 +208,16 @@ impl Wa {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (media_tx, media_rx) = mpsc::unbounded_channel();
         let (status, _) = watch::channel(WaStatus::default());
+        let (interval, cap) = (cfg.media.recovery_interval_secs, cfg.media.recovery_daily_cap);
+        let history = db
+            .call(|c| {
+                let interrupted = db::reset_interrupted_reuploads(c)?;
+                if interrupted > 0 {
+                    tracing::info!(interrupted, "media re-upload requests interrupted by the restart marked failed");
+                }
+                db::reupload_times_since(c, db::now() - 86_400)
+            })
+            .await?;
         let inner = Arc::new(Inner {
             cfg,
             db,
@@ -220,10 +236,13 @@ impl Wa {
             group_fetch: StdMutex::new(HashSet::new()),
             media_inflight: StdMutex::new(HashSet::new()),
             lid_backfill_running: AtomicBool::new(false),
+            reupload_limiter: StdMutex::new(recovery::Limiter::new(interval, cap, history)),
+            recovery_wake: Notify::new(),
         });
         tokio::spawn(inner.clone().event_loop(event_rx));
         tokio::spawn(inner.clone().media_worker(media_rx));
         tokio::spawn(inner.clone().housekeeping(shutdown.clone()));
+        tokio::spawn(inner.clone().recovery_worker(shutdown.clone()));
         let supervisor = tokio::spawn(inner.clone().supervise(cmd_rx, stop_rx, shutdown));
         Ok((Self { inner }, supervisor))
     }
@@ -550,9 +569,184 @@ impl Wa {
         Ok(())
     }
 
-    /// Download (or retry) a message's media right now.
+    /// Download (or retry) a message's media right now. If the CDN copy is
+    /// gone, the phone is asked to re-upload it (waits up to about a minute).
     pub async fn download_media_now(&self, rowid: i64) -> Result<()> {
-        self.inner.download_media(rowid).await
+        self.inner.recover_media(rowid, Mode::OnDemand).await
+    }
+
+    /// Put failed media into the background recovery queue.
+    pub async fn queue_media_recovery(&self, sel: db::RecoverySelection) -> Result<db::QueueReport> {
+        let report = self.inner.db.call(move |c| db::queue_media_recovery(c, &sel)).await?;
+        if report.queued > 0 {
+            self.inner.recovery_wake.notify_one();
+        }
+        Ok(report)
+    }
+
+    /// Queue progress and limits, for `retry_media` and the dashboard.
+    pub async fn media_recovery_status(&self) -> Result<RecoveryStatus> {
+        let progress = self.inner.db.call(|c| db::recovery_progress(c)).await?;
+        let now = db::now();
+        let (used_24h, paused_until) = {
+            let mut l = self.inner.reupload_limiter.lock().unwrap_or_else(|e| e.into_inner());
+            (l.used_24h(now), l.paused_until(now))
+        };
+        let m = &self.inner.cfg.media;
+        Ok(RecoveryStatus {
+            progress,
+            enabled: m.recovery_enabled,
+            connected: self.inner.status.borrow().state == ConnState::Connected,
+            paused_until,
+            interval_secs: m.recovery_interval_secs,
+            daily_cap: m.recovery_daily_cap,
+            used_24h,
+        })
+    }
+}
+
+/// State of the media recovery queue.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecoveryStatus {
+    pub progress: db::RecoveryProgress,
+    pub enabled: bool,
+    pub connected: bool,
+    /// The queue is paused (the phone did not answer) until this time.
+    pub paused_until: Option<i64>,
+    pub interval_secs: u64,
+    pub daily_cap: u32,
+    /// Re-upload requests in the last 24 hours.
+    pub used_24h: usize,
+}
+
+impl RecoveryStatus {
+    /// One-paragraph summary for people and Claude.
+    pub fn summary(&self) -> String {
+        let p = &self.progress;
+        let mut s = format!(
+            "Recovery queue: {} waiting ({} deferred after a failed try), {} waiting for the phone now.",
+            p.waiting, p.deferred, p.in_progress
+        );
+        if let Some(b) = p.batch_started_at {
+            s.push_str(&format!(
+                " Since {}: {} recovered, {} unavailable (no longer on the phone), {} failed.",
+                crate::mcp::fmt_ts(b),
+                p.recovered,
+                p.unavailable,
+                p.failed
+            ));
+        }
+        s.push_str(&format!(
+            " Rate: at most one re-upload request every {}s and {} per day ({} used in the last 24h).",
+            self.interval_secs, self.daily_cap, self.used_24h
+        ));
+        if !self.enabled {
+            s.push_str(
+                " The background queue is DISABLED (media.recovery_enabled = false); only download_media recovers files.",
+            );
+        } else if !self.connected {
+            s.push_str(" WhatsApp is not connected: the queue resumes when it is.");
+        } else if let Some(t) = self.paused_until {
+            s.push_str(&format!(
+                " Paused until {}: the phone did not answer (it must be online).",
+                crate::mcp::fmt_ts(t)
+            ));
+        }
+        s
+    }
+}
+
+/// [`recovery::MediaBackend`] backed by the live WhatsApp client.
+struct LiveBackend<'a> {
+    inner: &'a Inner,
+    client: &'a Client,
+    rowid: i64,
+    background: bool,
+}
+
+impl recovery::MediaBackend for LiveBackend<'_> {
+    async fn download(&self, source: recovery::Source<'_>, max: u64) -> Result<Vec<u8>, recovery::FetchError> {
+        use recovery::{FetchError, Source};
+        let limits = DownloadLimits::new(max + 64 * 1024, max);
+        let result = match source {
+            Source::Original(message) => {
+                let d = convert::downloadable(message)
+                    .ok_or_else(|| FetchError::Unusable("the message has no downloadable media".into()))?;
+                self.client.download(d, limits).await
+            }
+            Source::Reuploaded { direct_path, info } => {
+                let (Some(key), Some(sha)) = (info.media_key, info.file_sha256.as_deref()) else {
+                    return Err(FetchError::Unusable("no media key".into()));
+                };
+                let params =
+                    DownloadParams::reupload(direct_path, &key, sha, info.file_length.unwrap_or(0), info.media_type)
+                        .map_err(|e| FetchError::Unusable(e.to_string()))?;
+                self.client.download(&params, limits).await
+            }
+        };
+        result.map_err(|e| recovery::classify_download_error(&e))
+    }
+
+    async fn before_reupload(&self) -> Result<(), String> {
+        use recovery::Gate;
+        let mut waited = 0;
+        loop {
+            let gate = {
+                let mut l = self.inner.reupload_limiter.lock().unwrap_or_else(|e| e.into_inner());
+                l.try_acquire(db::now(), self.background)
+            };
+            match gate {
+                Gate::Ready => break,
+                Gate::Wait(s) if waited + s <= 120 => {
+                    waited += s;
+                    tokio::time::sleep(Duration::from_secs(s.max(1) as u64)).await;
+                }
+                Gate::Wait(_) => return Err("too many re-upload requests right now; try again shortly".into()),
+                Gate::CapReached { until } => {
+                    return Err(format!(
+                        "daily limit of re-upload requests reached (next slot {})",
+                        crate::mcp::fmt_ts(until)
+                    ));
+                }
+                Gate::Paused { until } => {
+                    return Err(format!(
+                        "recovery paused until {}: the phone did not answer recently",
+                        crate::mcp::fmt_ts(until)
+                    ));
+                }
+            }
+        }
+        let rowid = self.rowid;
+        self.inner
+            .db
+            .call(move |c| db::mark_reupload_requested(c, rowid))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn request_reupload(
+        &self,
+        target: &recovery::ReuploadTarget,
+        media_key: &[u8; 32],
+    ) -> Result<recovery::ReuploadReply, recovery::ReuploadFailure> {
+        use recovery::{ReuploadFailure, ReuploadReply};
+        use whatsapp_rust::{MediaReuploadError, MediaReuploadPhase, MediaReuploadRequest, MediaRetryResult};
+        let (chat, sender) = target.jids().map_err(ReuploadFailure::Other)?;
+        let id = MessageId::new(&target.id).map_err(|e| ReuploadFailure::Other(e.to_string()))?;
+        let message_ref = MessageRef::new(&chat, id, sender.as_ref(), target.from_me)
+            .map_err(|e| ReuploadFailure::Other(e.to_string()))?;
+        let request = MediaReuploadRequest { target: message_ref, media_key };
+        tracing::debug!(rowid = self.rowid, chat = %target.chat, "asking the phone to re-upload media");
+        match self.client.media_reupload().request(&request).await {
+            Ok(MediaRetryResult::Success { direct_path, .. }) => Ok(ReuploadReply::Ready { direct_path }),
+            Ok(MediaRetryResult::NotFound) => Ok(ReuploadReply::NotFound),
+            Ok(MediaRetryResult::GeneralError) => Ok(ReuploadReply::GeneralError),
+            Ok(MediaRetryResult::DecryptionError) => Ok(ReuploadReply::DecryptionError),
+            Err(e @ MediaReuploadError::Timeout { phase: MediaReuploadPhase::Notification }) => {
+                Err(ReuploadFailure::PhoneOffline(e.to_string()))
+            }
+            Err(e) => Err(ReuploadFailure::Other(e.to_string())),
+        }
     }
 }
 
@@ -860,7 +1054,7 @@ impl Inner {
             tokio::spawn(async move {
                 let _permit = permit;
                 if inner.status.borrow().state == ConnState::Connected
-                    && let Err(e) = inner.download_media(rowid).await
+                    && let Err(e) = inner.recover_media(rowid, Mode::Eager).await
                 {
                     tracing::warn!(rowid, error = %e, "media download failed");
                 }
@@ -873,41 +1067,168 @@ impl Inner {
         }
     }
 
-    async fn download_media(&self, rowid: i64) -> Result<()> {
+    /// Download a message's media (see [`Mode`]), record the result and keep
+    /// the recovery queue up to date.
+    async fn recover_media(self: &Arc<Self>, rowid: i64, mode: Mode) -> Result<()> {
         let client = self.connected_client()?;
-        let raw = self
+        let job = self
             .db
-            .call(move |c| db::get_message_raw(c, rowid))
+            .call(move |c| db::media_job(c, rowid))
             .await?
-            .context("this message has no downloadable media")?;
-        let message = <wa::Message as ProtoMessage>::decode(&mut raw.as_slice())
-            .map_err(|e| anyhow!("corrupt stored message: {e:?}"))?;
-        let downloadable = convert::downloadable(&message).context("this message has no downloadable media")?;
-        let max = self.cfg.media.max_download_bytes;
-        match client
-            .download(downloadable, DownloadLimits::new(max + 64 * 1024, max))
-            .await
-        {
-            Ok(bytes) => {
-                let size = bytes.len() as i64;
-                let (path, sha) = self.media.put(bytes).await?;
-                self.db
-                    .call(move |c| {
-                        db::set_media_result(c, rowid, "downloaded", Some(&path), Some(&sha), Some(size), None)
-                    })
-                    .await?;
-                tracing::debug!(rowid, size, "media stored");
-                Ok(())
+            .context("message not found")?;
+        if job.row.media_status.is_none() {
+            bail!("this message has no media");
+        }
+        let (_, queue_attempts) = self
+            .db
+            .call(move |c| db::begin_media_attempt(c, rowid, mode == Mode::Background))
+            .await?;
+        let message = job
+            .raw
+            .as_deref()
+            .and_then(|raw| <wa::Message as ProtoMessage>::decode(&mut &raw[..]).ok());
+        let outcome = match &message {
+            None => recovery::Outcome::Failed {
+                error: "no download information was stored for this message".into(),
+                retry: recovery::Retry::Never,
+            },
+            Some(message) => {
+                let target = recovery::ReuploadTarget::from_row(&job.row);
+                let target = match target.jids() {
+                    Ok(_) => Some(target),
+                    Err(e) => {
+                        tracing::debug!(rowid, error = %e, "cannot address a re-upload request");
+                        None
+                    }
+                };
+                let backend = LiveBackend { inner: self, client: &client, rowid, background: mode == Mode::Background };
+                let max = self.cfg.media.max_download_bytes;
+                recovery::recover(&backend, message, target.as_ref(), mode != Mode::Eager, max, db::now()).await
             }
-            Err(e) => {
-                let msg = e.to_string();
-                let m = msg.clone();
-                self.db
-                    .call(move |c| db::set_media_result(c, rowid, "failed", None, None, None, Some(&m)))
-                    .await?;
-                Err(anyhow!("download failed: {msg}"))
+        };
+        self.apply_outcome(&job, mode, queue_attempts, outcome).await
+    }
+
+    async fn apply_outcome(
+        &self,
+        job: &db::MediaJob,
+        mode: Mode,
+        queue_attempts: i64,
+        outcome: recovery::Outcome,
+    ) -> Result<()> {
+        use recovery::{Outcome, Retry};
+        let rowid = job.row.rowid;
+        let (status, error, retry) = match outcome {
+            Outcome::Downloaded { bytes, via_reupload } => {
+                self.store_downloaded(rowid, bytes).await?;
+                if via_reupload {
+                    tracing::info!(rowid, "media recovered: the phone re-uploaded it");
+                }
+                return Ok(());
+            }
+            Outcome::TooLarge(e) => ("too_large", e, Retry::Never),
+            Outcome::Unavailable(e) => ("unavailable", e, Retry::Never),
+            Outcome::Failed { error, retry } => ("failed", error, retry),
+        };
+        let now = db::now();
+        let m = &self.cfg.media;
+        let queue = queue_decision(mode, retry, queue_attempts, m.recovery_max_attempts, now);
+        let auto_enqueue = mode == Mode::Eager
+            && retry != Retry::Never
+            && m.recovery_enabled
+            && m.recovery_auto_max_age_days > 0
+            && job.row.ts >= now - i64::from(m.recovery_auto_max_age_days) * 86_400;
+        if retry == Retry::PhoneOffline {
+            let mut l = self.reupload_limiter.lock().unwrap_or_else(|e| e.into_inner());
+            l.pause_until(now + m.recovery_offline_backoff_secs as i64);
+        }
+        let e = error.clone();
+        let queued = self
+            .db
+            .call(move |c| {
+                db::set_media_result(c, rowid, status, None, None, None, Some(&e))?;
+                if let Some(after) = queue {
+                    db::set_recovery_retry(c, rowid, after)?;
+                }
+                if auto_enqueue {
+                    return db::enqueue_media_recovery(c, rowid);
+                }
+                Ok(false)
+            })
+            .await?;
+        if queued {
+            self.recovery_wake.notify_one();
+        }
+        Err(anyhow!("{error}"))
+    }
+
+    /// The single place where a media download completes: the file is stored
+    /// (encrypted) and the message marked `downloaded`. Post-download
+    /// processing (e.g. voice transcription) hooks in here.
+    async fn store_downloaded(&self, rowid: i64, bytes: Vec<u8>) -> Result<()> {
+        let size = bytes.len() as i64;
+        let (path, sha) = self.media.put(bytes).await?;
+        self.db
+            .call(move |c| {
+                db::set_media_result(c, rowid, "downloaded", Some(&path), Some(&sha), Some(size), None)?;
+                db::set_recovery_retry(c, rowid, None)
+            })
+            .await?;
+        tracing::debug!(rowid, size, "media stored");
+        Ok(())
+    }
+
+    /// Background recovery queue: newest first, one message at a time, only
+    /// while connected, re-upload requests spaced and capped by the limiter.
+    async fn recovery_worker(self: Arc<Self>, shutdown: CancellationToken) {
+        loop {
+            let wait = self.recovery_step().await;
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = self.recovery_wake.notified() => {}
+                _ = shutdown.cancelled() => return,
             }
         }
+    }
+
+    /// Work on one queued message if allowed; returns how long to wait before the next step.
+    async fn recovery_step(self: &Arc<Self>) -> Duration {
+        if !self.cfg.media.recovery_enabled {
+            return Duration::from_secs(3600);
+        }
+        if self.status.borrow().state != ConnState::Connected {
+            return Duration::from_secs(15);
+        }
+        let now = db::now();
+        let gate = {
+            let mut l = self.reupload_limiter.lock().unwrap_or_else(|e| e.into_inner());
+            l.check(now, true)
+        };
+        match gate {
+            recovery::Gate::Ready => {}
+            recovery::Gate::Wait(s) => return Duration::from_secs(s.max(1) as u64),
+            recovery::Gate::CapReached { until } | recovery::Gate::Paused { until } => {
+                return Duration::from_secs((until - now).clamp(1, 600) as u64);
+            }
+        }
+        let skip: Vec<i64> = self.media_inflight.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+        let next = match self.db.call(move |c| db::next_media_recovery(c, now, &skip)).await {
+            Ok(Some(rowid)) => rowid,
+            Ok(None) => return Duration::from_secs(60),
+            Err(e) => {
+                tracing::error!(error = %e, "media recovery queue");
+                return Duration::from_secs(60);
+            }
+        };
+        if !self.media_inflight.lock().unwrap_or_else(|e| e.into_inner()).insert(next) {
+            return Duration::from_secs(1);
+        }
+        match self.recover_media(next, Mode::Background).await {
+            Ok(()) => tracing::debug!(rowid = next, "queued media recovered"),
+            Err(e) => tracing::info!(rowid = next, error = %e, "queued media not recovered"),
+        }
+        self.media_inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&next);
+        Duration::from_millis(500)
     }
 
     async fn event_loop(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Arc<Event>>) {
@@ -957,6 +1278,9 @@ impl Inner {
                 }
                 self.enqueue_pending_media().await;
                 self.clone().spawn_lid_backfill();
+                // The phone may be reachable again: resume media recovery.
+                self.reupload_limiter.lock().unwrap_or_else(|e| e.into_inner()).resume();
+                self.recovery_wake.notify_one();
             }
             Event::Disconnected(d) => {
                 let reason = format!("{:?}", d.reason);

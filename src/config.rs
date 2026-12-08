@@ -129,6 +129,23 @@ pub struct MediaConfig {
     pub signed_url_ttl_secs: u64,
     /// Images up to this size are returned inline as image content.
     pub max_inline_image_bytes: u64,
+    /// Background recovery of failed media (asks the phone to re-upload files
+    /// whose CDN link expired or was deleted). Runs only while connected.
+    pub recovery_enabled: bool,
+    /// Minimum seconds between two re-upload requests to the phone (background
+    /// queue and on-demand `download_media` share this spacing).
+    pub recovery_interval_secs: u64,
+    /// Maximum re-upload requests the background queue sends per 24 hours.
+    /// On-demand `download_media` is not capped (it is one file at a time).
+    pub recovery_daily_cap: u32,
+    /// Attempts per message before the queue gives up on it (it stays `failed`).
+    pub recovery_max_attempts: u32,
+    /// Pause the queue for this long when the phone does not answer (offline).
+    pub recovery_offline_backoff_secs: u64,
+    /// New download failures of messages younger than this many days are
+    /// queued for recovery automatically (0 = only explicit `retry_media` /
+    /// dashboard requests queue anything).
+    pub recovery_auto_max_age_days: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +252,12 @@ impl Default for MediaConfig {
             download_concurrency: 4,
             signed_url_ttl_secs: 300,
             max_inline_image_bytes: 3_500_000,
+            recovery_enabled: true,
+            recovery_interval_secs: 5,
+            recovery_daily_cap: 500,
+            recovery_max_attempts: 3,
+            recovery_offline_backoff_secs: 600,
+            recovery_auto_max_age_days: 30,
         }
     }
 }
@@ -354,6 +377,9 @@ impl Config {
         }
         if self.media.download_concurrency == 0 {
             bail!("media.download_concurrency must be greater than zero");
+        }
+        if self.media.recovery_interval_secs == 0 || self.media.recovery_max_attempts == 0 {
+            bail!("media.recovery_interval_secs and media.recovery_max_attempts must be greater than zero");
         }
         Ok(())
     }

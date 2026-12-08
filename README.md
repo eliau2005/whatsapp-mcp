@@ -106,11 +106,38 @@ Run it as an unprivileged user (e.g. a systemd unit with `User=whatsapp-mcp`, `D
 | `search_contacts` | Contacts and chats by name or phone number. Returns JIDs for the other tools. |
 | `send_message` | Send text, optionally as a reply to a message. |
 | `send_file` | Send an image / video / audio / document given as **base64** or a **URL**. URL fetching is SSRF-protected. |
-| `download_media` | **Images** come back directly as image content. Other files come back as a **signed URL** valid for `media.signed_url_ttl_secs` (default 5 min). |
+| `download_media` | **Images** come back directly as image content. Other files come back as a **signed URL** valid for `media.signed_url_ttl_secs` (default 5 min). Media not stored yet is downloaded on the spot; if WhatsApp's link expired or the file was deleted from its CDN, the **phone is asked to re-upload it** (see *Media recovery*). |
+| `list_media` | Media (image / video / audio / voice / document / sticker) in one chat or across chats, newest first, filtered by kind, sender (name, phone number or `me`), time range and download status, with paging. Answers "all documents Beni sent this month" in one call; returns message ids for `download_media`. |
+| `retry_media` | Queue failed media for **recovery** by message ids, chat and/or time range (`from` alone = all failed since a date); reports how many were queued and the queue's progress. Without arguments it only reports progress. |
 | `mark_read` | Send read receipts for specific messages or everything unread in a chat. **Disabled by default** (`policy.allow_mark_read`): the tool isn't offered to Claude unless you enable it, so reading chats through Claude never turns your blue ticks on. |
 
 Recipients can be given as `+15551234567`, `15551234567`, or a JID (`...@s.whatsapp.net`, `...@g.us`,
 `...@lid`).
+
+### Media recovery
+
+WhatsApp media links are signed and expire (the `oe=` parameter of the link), and the CDN deletes
+files after a while. Media from the initial history sync is hit hardest: typically almost everything
+older than a few weeks fails with HTTP 403 (expired link) or 404/410 (file deleted). WhatsApp Web
+recovers such files by asking the **phone** to upload them again, and so does this server:
+
+- `download_media` first tries the stored link (unless it has visibly expired); if the CDN refuses,
+  it sends a re-upload request to the phone, waits for the new link (up to about a minute) and
+  downloads from there. If the phone no longer has the file, the media is marked `unavailable`.
+- A **background queue** works through queued media newest first, one message at a time, only while
+  WhatsApp is connected: at most one re-upload request every `media.recovery_interval_secs` (5 s)
+  and `media.recovery_daily_cap` (500) per 24 h, each message at most `media.recovery_max_attempts`
+  times, with a pause of `media.recovery_offline_backoff_secs` when the phone does not answer. Queue
+  media with `retry_media` or the **Recover failed media** button on the dashboard (per account,
+  optional since-date, live progress counters). New download failures of messages younger than
+  `media.recovery_auto_max_age_days` are queued automatically.
+- Every media message has a status (`pending`, `downloaded`, `failed`, `reupload_requested`,
+  `unavailable`, `skipped`, `too_large`) plus attempt count, last error and timestamps.
+- `whatsapp-mcp diag media` prints a read-only per-month breakdown: downloaded / failed /
+  unavailable / other, CDN 403 vs 404/410, and whether each failed link had expired.
+
+The phone must be online for recovery. Re-upload requests go to your own phone only; nothing is sent
+to your contacts.
 
 ## Security model
 
@@ -172,6 +199,8 @@ sandboxing CSP, and never render active content (HTML/SVG) on the server's origi
   A backup holds consistent SQLCipher snapshots of both databases plus the encrypted media, encrypted
   again as a whole. Restoring needs the same `db_key` (and the passphrase, if one was used).
 - **Status**: `whatsapp-mcp status`, `whatsapp-mcp groups status`, `whatsapp-mcp allowlist list`.
+- **Media diagnostics**: `whatsapp-mcp diag media` (read-only, safe while the server runs) shows
+  media results per month and the recovery queue; see *Media recovery*.
 - **One instance only**: the data directory is locked. Two clients on one WhatsApp session would keep
   kicking each other off.
 
