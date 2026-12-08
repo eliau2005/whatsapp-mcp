@@ -19,8 +19,13 @@ control_listen = "127.0.0.1:8081"
 trust_proxy_headers = false
 
 [storage]
+# Layout: server.db (account registry, OAuth, admin sessions, per-connection account access)
+# and accounts/<id>/ per WhatsApp account (messages.db, session.db, media/, staging/).
+# A single-account data directory is migrated into accounts/main/ automatically on start.
+# Accounts are added, paired and removed in the dashboard or with `pair --new-account <name>`.
 data_dir = "./data"
-# Master encryption secret (>= 32 chars; `whatsapp-mcp gen-key`). Prefer the file form.
+# Master encryption secret (>= 32 chars; `whatsapp-mcp gen-key`). Every database and media key
+# (per account, bound to its id) is derived from it. Prefer the file form.
 # db_key = "..."
 db_key_file = "./secrets/db_key"
 

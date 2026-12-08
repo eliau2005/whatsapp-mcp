@@ -142,6 +142,7 @@ async fn health(State(app): State<SharedApp>, Query(q): Query<HealthQuery>) -> R
         db_ok &= a.db.ping().await.is_ok();
         let wa = a.wa.status();
         all_connected &= wa.state == crate::wa::ConnState::Connected;
+        // No labels or phone numbers here: /health is public.
         accounts.push(json!({
             "id": a.id,
             "state": wa.state,
@@ -174,9 +175,14 @@ struct MediaQuery {
     sig: String,
 }
 
-async fn media(State(app): State<SharedApp>, Path(rowid): Path<i64>, Query(q): Query<MediaQuery>) -> Response {
-    let Some(acct) = app.default_account() else {
-        return (StatusCode::NOT_FOUND, "not found\n").into_response();
+async fn media(
+    State(app): State<SharedApp>,
+    Path((account, rowid)): Path<(String, i64)>,
+    Query(q): Query<MediaQuery>,
+) -> Response {
+    // The signature binds the account id: a link never serves another account's media.
+    let Some(acct) = app.account_by_id(&account) else {
+        return (StatusCode::FORBIDDEN, "link invalid or expired\n").into_response();
     };
     if !acct.media.verify_url(rowid, q.exp, &q.sig) {
         return (StatusCode::FORBIDDEN, "link invalid or expired\n").into_response();
@@ -295,13 +301,14 @@ pub fn router(app: SharedApp, shutdown: CancellationToken) -> Router {
     let mut public = Router::new()
         .route("/", get(root))
         .route("/health", get(health))
-        .route("/media/{rowid}", get(media))
+        .route("/media/{account}/{rowid}", get(media))
         .route("/.well-known/oauth-protected-resource", get(oauth::protected_resource_metadata))
         .route("/.well-known/oauth-protected-resource/mcp", get(oauth::protected_resource_metadata))
         .route("/.well-known/oauth-authorization-server", get(oauth::authorization_server_metadata))
         .route("/.well-known/oauth-authorization-server/mcp", get(oauth::authorization_server_metadata))
         .route("/register", post(oauth::register))
         .route("/authorize", get(oauth::authorize_get).post(oauth::authorize_post))
+        .route("/authorize/accounts", post(oauth::authorize_accounts_post))
         .route("/token", post(oauth::token))
         .route("/revoke", post(oauth::revoke));
     if app.cfg.server.admin_listen.is_none() {

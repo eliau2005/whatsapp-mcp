@@ -6,9 +6,13 @@
 //! [`App::accounts_for_client`], the single place where a connection's access
 //! to accounts is decided.
 
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
+use anyhow::{Context, Result};
+
+use crate::accounts::{self, Runtime, Starter};
 use crate::config::Config;
 use crate::crypto::Keys;
 use crate::db::Db;
@@ -40,6 +44,18 @@ impl Account {
         }
     }
 
+    /// The same account under another label (all state is shared).
+    pub fn relabeled(&self, label: &str) -> Account {
+        Account {
+            id: self.id.clone(),
+            label: label.to_string(),
+            db: self.db.clone(),
+            media: self.media.clone(),
+            wa: self.wa.clone(),
+            policy: self.policy.clone(),
+        }
+    }
+
     /// Whether `reference` (id, label or phone number) names this account.
     pub fn matches(&self, reference: &str) -> bool {
         let r = reference.trim();
@@ -53,11 +69,13 @@ impl Account {
 
 pub struct App {
     pub cfg: Arc<Config>,
-    /// Server-level store: OAuth clients/tokens, admin sessions, server audit.
-    /// (In the single-account layout this is the account's database file;
-    /// multi-account support moves it to its own `server.db`.)
+    /// Server registry (`server.db`): accounts and per-connection account
+    /// grants, OAuth clients/tokens, admin sessions, server-level audit.
     pub server_db: Db,
     accounts: RwLock<Vec<Arc<Account>>>,
+    /// Starts account runtimes (set when the server runs accounts itself).
+    starter: OnceLock<Starter>,
+    runtimes: Mutex<HashMap<String, Runtime>>,
     pub keys: Keys,
     pub admin: AdminCredentials,
     pub http_limiter: Limiter,
@@ -92,6 +110,8 @@ impl App {
             cfg,
             server_db,
             accounts: RwLock::new(accounts),
+            starter: OnceLock::new(),
+            runtimes: Mutex::new(HashMap::new()),
             keys,
             admin,
             http_limiter,
@@ -116,7 +136,6 @@ impl App {
         self.accounts.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    #[allow(dead_code)] // used once accounts can be addressed by id (URLs, grants)
     pub fn account_by_id(&self, id: &str) -> Option<Arc<Account>> {
         self.all_accounts().into_iter().find(|a| a.id == id)
     }
@@ -126,13 +145,119 @@ impl App {
         self.all_accounts().into_iter().next()
     }
 
-    /// The accounts an OAuth client (one Claude connection) may access.
+    /// The accounts an OAuth client (one Claude connection) may access: those
+    /// granted to it on the consent screen or in the dashboard
+    /// (`client_accounts` in `server.db`, read on every call so changes apply
+    /// to the next tool call).
     ///
     /// This is the only authorization decision for account data: every MCP
-    /// tool resolves its account(s) through it. Single-account layout: the
-    /// connection may use the one account.
-    pub async fn accounts_for_client(&self, _client_id: &str) -> Vec<Arc<Account>> {
+    /// tool resolves its account(s) through it. Fails closed.
+    pub async fn accounts_for_client(&self, client_id: &str) -> Vec<Arc<Account>> {
+        let id = client_id.to_string();
+        let granted = match self.server_db.call(move |c| accounts::client_accounts(c, &id)).await {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read account grants");
+                return Vec::new();
+            }
+        };
         self.all_accounts()
+            .into_iter()
+            .filter(|a| granted.iter().any(|g| g == &a.id))
+            .collect()
+    }
+
+    /// Hand over the account runtimes started by [`accounts::bootstrap`].
+    pub fn attach_runtimes(&self, starter: Starter, runtimes: HashMap<String, Runtime>) {
+        let _ = self.starter.set(starter);
+        self.runtimes.lock().unwrap_or_else(|e| e.into_inner()).extend(runtimes);
+    }
+
+    /// Registry rows (label, phone, key scheme, ...) of all accounts.
+    pub async fn account_rows(&self) -> Vec<accounts::AccountRow> {
+        self.server_db.call(|c| accounts::list(c)).await.unwrap_or_default()
+    }
+
+    /// Register a new account and start its WhatsApp client (unpaired).
+    pub async fn add_account(&self, label: &str, actor: &str) -> Result<Arc<Account>> {
+        let starter = self.starter.get().context("accounts cannot be added in this mode")?;
+        let label = label.to_string();
+        let row = self.server_db.call(move |c| accounts::create(c, &label)).await?;
+        let (account, runtime) = match starter.start(&row).await {
+            Ok(v) => v,
+            Err(e) => {
+                let id = row.id.clone();
+                let _ = self.server_db.call(move |c| accounts::delete(c, &id)).await;
+                return Err(e);
+            }
+        };
+        self.runtimes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(row.id.clone(), runtime);
+        self.accounts.write().unwrap_or_else(|e| e.into_inner()).push(account.clone());
+        self.server_audit(actor, "account_add", &row.id, serde_json::json!({ "label": row.label })).await;
+        Ok(account)
+    }
+
+    pub async fn rename_account(&self, id: &str, label: &str, actor: &str) -> Result<()> {
+        let (i, l) = (id.to_string(), label.to_string());
+        let label = self.server_db.call(move |c| accounts::rename(c, &i, &l)).await?;
+        {
+            let mut list = self.accounts.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = list.iter_mut().find(|a| a.id == id) {
+                *slot = Arc::new(slot.relabeled(&label));
+            }
+        }
+        self.server_audit(actor, "account_rename", id, serde_json::json!({ "label": label })).await;
+        Ok(())
+    }
+
+    /// Unlink (when linked), stop and forget an account and delete all of its
+    /// data: messages, session keys, media, grants.
+    pub async fn remove_account(&self, id: &str, actor: &str) -> Result<()> {
+        let account = self.account_by_id(id).context("unknown account")?;
+        if account.wa.status().phone.is_some()
+            && let Err(e) = tokio::time::timeout(Duration::from_secs(20), account.wa.unlink())
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
+        {
+            tracing::warn!(account = %id, error = %e, "could not log the device out before removal");
+        }
+        let runtime = self.runtimes.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        if let Some(r) = runtime {
+            r.stop().await;
+        }
+        self.accounts.write().unwrap_or_else(|e| e.into_inner()).retain(|a| a.id != id);
+        let i = id.to_string();
+        self.server_db.call(move |c| accounts::delete(c, &i)).await?;
+        let dir = accounts::account_dir(&self.cfg.storage.data_dir, id);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
+        }
+        self.server_audit(actor, "account_remove", id, serde_json::json!({ "label": account.label })).await;
+        Ok(())
+    }
+
+    /// Stop every account's WhatsApp client (server shutdown).
+    pub async fn stop_accounts(&self) {
+        let all: Vec<Runtime> = self
+            .runtimes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, r)| r)
+            .collect();
+        futures::future::join_all(all.into_iter().map(Runtime::stop)).await;
+    }
+
+    /// Record a server-level event (accounts, OAuth, admin) in `server.db`.
+    pub async fn server_audit(&self, actor: &str, action: &str, target: &str, detail: serde_json::Value) {
+        let (a, ac, t) = (actor.to_string(), action.to_string(), target.to_string());
+        let _ = self
+            .server_db
+            .call(move |c| crate::db::audit(c, &a, &ac, Some(&t), None, "ok", &detail))
+            .await;
     }
 }
 

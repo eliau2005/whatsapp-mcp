@@ -212,9 +212,10 @@ impl Policy {
             self.webhook.notify(
                 "approval_required",
                 &format!(
-                    "A message to {} needs your approval: {}/admin/approvals",
+                    "A message to {} needs your approval: {}/admin/approvals?account={}",
                     ident::display_phone(target).unwrap_or_else(|| target.to_string()),
-                    self.cfg.admin_base_url()
+                    self.cfg.admin_base_url(),
+                    self.media.account()
                 ),
                 json!({ "approval_id": id, "target": target }),
             );

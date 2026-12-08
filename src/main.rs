@@ -1,5 +1,6 @@
 //! whatsapp-mcp: a self-hosted WhatsApp MCP server for Claude.
 
+mod accounts;
 mod admin;
 mod app;
 mod backup;
@@ -31,7 +32,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{AdminCredentials, App};
+use crate::app::AdminCredentials;
 use crate::config::Config;
 use crate::crypto::Keys;
 use crate::db::Db;
@@ -56,20 +57,35 @@ enum Command {
         /// Phone number (with country code) to request an 8-character pairing code instead of a QR code.
         #[arg(long)]
         phone: Option<String>,
+        /// Account to pair (name, id or phone number); needed when there are several.
+        #[arg(long)]
+        account: Option<String>,
+        /// Create a new account with this name and pair it.
+        #[arg(long, conflicts_with = "account")]
+        new_account: Option<String>,
     },
-    /// Show the WhatsApp connection status of the running server.
-    Status,
+    /// Show the WhatsApp connection status of the running server (all accounts by default).
+    Status {
+        #[arg(long)]
+        account: Option<String>,
+    },
     /// Switch Claude's access to group chats on or off, or show it.
     Groups {
         #[arg(value_parser = ["on", "off", "status"])]
         state: String,
+        /// Account (name, id or phone number); needed when there are several.
+        #[arg(long)]
+        account: Option<String>,
     },
     /// Manage numbers that may be messaged without prior history.
     Allowlist {
         #[command(subcommand)]
         action: AllowlistCmd,
+        /// Account (name, id or phone number); needed when there are several.
+        #[arg(long, global = true)]
+        account: Option<String>,
     },
-    /// Encrypted backups.
+    /// Encrypted backups (the server registry and every account).
     Backup {
         #[command(subcommand)]
         action: BackupCmd,
@@ -142,10 +158,10 @@ fn main() -> Result<()> {
     rt.block_on(async move {
         match command {
             Command::Serve => serve(config).await,
-            Command::Pair { phone } => pair(config, phone).await,
-            Command::Status => status(config).await,
-            Command::Groups { state } => groups(config, &state),
-            Command::Allowlist { action } => allowlist(config, action),
+            Command::Pair { phone, account, new_account } => pair(config, phone, account, new_account).await,
+            Command::Status { account } => status(config, account).await,
+            Command::Groups { state, account } => groups(config, &state, account.as_deref()),
+            Command::Allowlist { action, account } => allowlist(config, action, account.as_deref()),
             Command::Backup { action } => backup_cmd(config, action),
             Command::Healthcheck { require_connected } => healthcheck(config, require_connected).await,
             Command::HashPassword | Command::TotpSetup { .. } | Command::GenKey => unreachable!(),
@@ -189,9 +205,22 @@ fn try_lock(dir: &Path) -> Result<Option<std::fs::File>> {
     }
 }
 
-fn open_db(config: &Config, keys: &Keys) -> Result<Db> {
+/// The server registry, for CLI commands. When the server is not running the
+/// data directory is migrated/initialised first (as the server would).
+fn open_registry_cli(config: &Config, keys: &Keys) -> Result<Db> {
     let dir = data_dir(config)?;
-    Db::open(&dir.join(backup::MESSAGES_DB), &keys.messages_db)
+    match try_lock(&dir)? {
+        Some(_lock) => accounts::open_registry(&dir, keys),
+        None => Db::open_server(&dir.join(accounts::SERVER_DB), &keys.server_db),
+    }
+}
+
+/// The message database of the account a CLI command names.
+fn open_account_cli(config: &Config, keys: &Keys, account: Option<&str>) -> Result<(accounts::AccountRow, Db)> {
+    let server = open_registry_cli(config, keys)?;
+    let row = server.with(|c| accounts::resolve(c, account))?;
+    let db = accounts::open_account_db(&data_dir(config)?, keys, &row)?;
+    Ok((row, db))
 }
 
 fn totp_from_secret(secret: totp_rs::Secret, account: &str) -> Result<totp_rs::Totp> {
@@ -223,14 +252,6 @@ async fn serve(config: Config) -> Result<()> {
     let keys = Keys::derive(&secrets.db_key);
     let config = Arc::new(config);
 
-    let db = Db::open(&dir.join(backup::MESSAGES_DB), &keys.messages_db)?;
-    let session_db = wa::open_session_db(&dir.join(backup::SESSION_DB), &keys.session_db).await?;
-    let media = Arc::new(media::MediaStore::new(
-        &dir,
-        keys.media.clone(),
-        keys.url_signing.clone(),
-        config.server.public_url.clone(),
-    )?);
     let webhook = webhook::Webhook::new(
         secrets.webhook_url.clone(),
         secrets.webhook_secret.clone(),
@@ -251,26 +272,9 @@ async fn serve(config: Config) -> Result<()> {
     }
 
     let shutdown = CancellationToken::new();
-    let (wa, supervisor) = wa::Wa::start(
-        config.clone(),
-        db.clone(),
-        media.clone(),
-        webhook.clone(),
-        session_db,
-        shutdown.clone(),
-    )
-    .await?;
-    let policy = Arc::new(policy::Policy::new(config.clone(), db.clone(), wa.clone(), media.clone(), webhook.clone()));
-    let account = Arc::new(app::Account {
-        id: "main".into(),
-        label: "main".into(),
-        db: db.clone(),
-        media,
-        wa,
-        policy,
-    });
-    // Single-account layout: server-level state shares the account database.
-    let app = Arc::new(App::new(config.clone(), db, vec![account], keys, admin, db::now()));
+    // Server registry (migrating a single-account data directory) and one
+    // WhatsApp runtime per account.
+    let app = accounts::bootstrap(config.clone(), keys, webhook, admin, shutdown.clone()).await?;
 
     // Periodic limiter cleanup.
     {
@@ -337,9 +341,7 @@ async fn serve(config: Config) -> Result<()> {
         })
         .await?;
     shutdown.cancel();
-    if tokio::time::timeout(Duration::from_secs(20), supervisor).await.is_err() {
-        tracing::warn!("WhatsApp client did not stop within 20s");
-    }
+    app.stop_accounts().await;
     let _ = std::fs::remove_file(control::token_path(&dir));
     tracing::info!("bye");
     Ok(())
@@ -414,21 +416,30 @@ where
     }
 }
 
-async fn pair(config: Config, phone: Option<String>) -> Result<()> {
+async fn pair(config: Config, phone: Option<String>, account: Option<String>, new_account: Option<String>) -> Result<()> {
     let dir = data_dir(&config)?;
     let lock = try_lock(&dir)?;
     if lock.is_none() {
         // Server is running: drive it over the control API.
         let client = control::ControlClient::new(config.server.control_listen, &dir)?;
+        let account = match &new_account {
+            Some(label) => {
+                let id = client.create_account(label).await?;
+                println!("Created account '{label}' (id {id}).");
+                Some(id)
+            }
+            None => account,
+        };
+        let account = account.as_deref();
         match &phone {
             Some(p) => {
-                client.pair_code(p).await?;
+                client.pair_code(account, p).await?;
             }
-            None => client.pair_qr().await?,
+            None => client.pair_qr(account).await?,
         }
-        return follow_pairing(|| client.status(), Duration::from_secs(600)).await;
+        return follow_pairing(|| client.status(account), Duration::from_secs(600)).await;
     }
-    // Standalone: run the WhatsApp client just for pairing + initial sync.
+    // Standalone: run the account's WhatsApp client just for pairing + initial sync.
     let secrets = config.secrets()?;
     let keys = Keys::derive(&secrets.db_key);
     let mut config = config;
@@ -436,16 +447,34 @@ async fn pair(config: Config, phone: Option<String>) -> Result<()> {
         config.server.public_url = "http://localhost".into();
     }
     let config = Arc::new(config);
-    let db = Db::open(&dir.join(backup::MESSAGES_DB), &keys.messages_db)?;
-    let session_db = wa::open_session_db(&dir.join(backup::SESSION_DB), &keys.session_db).await?;
-    let media = Arc::new(media::MediaStore::new(&dir, keys.media.clone(), keys.url_signing.clone(), config.server.public_url.clone())?);
+    let server = accounts::open_registry(&dir, &keys)?;
+    let row = match &new_account {
+        Some(label) => {
+            let row = server.with(|c| accounts::create(c, label))?;
+            println!("Created account '{}' (id {}).", row.label, row.id);
+            row
+        }
+        None => server.with(|c| accounts::resolve(c, account.as_deref()))?,
+    };
     let shutdown = CancellationToken::new();
-    let (wa, supervisor) = wa::Wa::start(config, db.clone(), media, webhook::Webhook::disabled(), session_db, shutdown.clone()).await?;
+    let starter = accounts::Starter {
+        cfg: config,
+        keys,
+        webhook: webhook::Webhook::disabled(),
+        data_dir: dir.clone(),
+        server,
+        shutdown: shutdown.clone(),
+    };
+    let (acct, runtime) = starter.start(&row).await?;
+    let (wa, db) = (acct.wa.clone(), acct.db.clone());
     tokio::time::sleep(Duration::from_millis(500)).await;
     if wa.status().phone.is_some() {
-        println!("WhatsApp is already linked (+{}). Unlink it from the dashboard first to pair again.", wa.status().phone.unwrap_or_default());
-        shutdown.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(15), supervisor).await;
+        println!(
+            "Account '{}' is already linked (+{}). Unlink it from the dashboard first to pair again.",
+            row.label,
+            wa.status().phone.unwrap_or_default()
+        );
+        runtime.stop().await;
         return Ok(());
     }
     match &phone {
@@ -478,47 +507,66 @@ async fn pair(config: Config, phone: Option<String>) -> Result<()> {
         }
         println!("\nDone. Start the server now.");
     }
-    shutdown.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(20), supervisor).await;
+    drop(acct);
+    runtime.stop().await;
     result
 }
 
-async fn status(config: Config) -> Result<()> {
+fn status_json(s: &wa::WaStatus) -> serde_json::Value {
+    serde_json::json!({
+        "state": s.state,
+        "phone": s.phone.as_ref().map(|p| format!("+{p}")),
+        "last_connected_at": s.last_connected_at,
+        "last_disconnected_at": s.last_disconnected_at,
+        "last_error": s.last_error,
+    })
+}
+
+async fn status(config: Config, account: Option<String>) -> Result<()> {
     let dir = data_dir(&config)?;
     if try_lock(&dir)?.is_some() {
         println!("The server is not running.");
         return Ok(());
     }
     let client = control::ControlClient::new(config.server.control_listen, &dir)?;
-    let s = client.status().await?;
-    println!("{}", serde_json::to_string_pretty(&serde_json::json!({
-        "state": s.state,
-        "phone": s.phone.map(|p| format!("+{p}")),
-        "last_connected_at": s.last_connected_at,
-        "last_disconnected_at": s.last_disconnected_at,
-        "last_error": s.last_error,
-    }))?);
+    let out = match account {
+        Some(a) => status_json(&client.status(Some(&a)).await?),
+        None => serde_json::Value::Array(
+            client
+                .accounts()
+                .await?
+                .iter()
+                .map(|a| {
+                    let mut v = status_json(&a.status);
+                    v["account"] = serde_json::json!(a.label);
+                    v["id"] = serde_json::json!(a.id);
+                    v
+                })
+                .collect(),
+        ),
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
 
-fn groups(config: Config, state: &str) -> Result<()> {
+fn groups(config: Config, state: &str, account: Option<&str>) -> Result<()> {
     let secrets = config.secrets()?;
     let keys = Keys::derive(&secrets.db_key);
-    let db = open_db(&config, &keys)?;
+    let (row, db) = open_account_cli(&config, &keys, account)?;
     db.with(|c| {
         if state != "status" {
             policy::set_groups_enabled_sync(c, state == "on", "cli")?;
         }
         let on = policy::groups_enabled_sync(c, &config)?;
-        println!("Group chat access: {}", if on { "ON" } else { "OFF" });
+        println!("Group chat access ({}): {}", row.label, if on { "ON" } else { "OFF" });
         Ok(())
     })
 }
 
-fn allowlist(config: Config, action: AllowlistCmd) -> Result<()> {
+fn allowlist(config: Config, action: AllowlistCmd, account: Option<&str>) -> Result<()> {
     let secrets = config.secrets()?;
     let keys = Keys::derive(&secrets.db_key);
-    let db = open_db(&config, &keys)?;
+    let (_row, db) = open_account_cli(&config, &keys, account)?;
     db.with(|c| {
         match action {
             AllowlistCmd::Add { number, note } => {
@@ -571,9 +619,11 @@ fn backup_cmd(config: Config, action: BackupCmd) -> Result<()> {
     let dir = data_dir(&config)?;
     match action {
         BackupCmd::Create { output, passphrase } => {
-            if !dir.join(backup::MESSAGES_DB).exists() {
+            if !dir.join(accounts::SERVER_DB).exists() && !dir.join(backup::MESSAGES_DB).exists() {
                 bail!("no database found in {}", dir.display());
             }
+            // Migrates a single-account layout first when the server is stopped.
+            drop(open_registry_cli(&config, &keys)?);
             let output = match output {
                 Some(o) => o,
                 None => {
@@ -583,8 +633,13 @@ fn backup_cmd(config: Config, action: BackupCmd) -> Result<()> {
                 }
             };
             let pass = passphrase.then(|| read_passphrase(true)).transpose()?;
-            let n = backup::create(&dir, &keys, &output, pass.as_deref())?;
-            println!("Backup written to {} ({n} media files).", output.display());
+            let s = backup::create(&dir, &keys, &output, pass.as_deref())?;
+            println!(
+                "Backup written to {} ({} account(s), {} media files).",
+                output.display(),
+                s.accounts,
+                s.media_files
+            );
             if pass.is_none() {
                 println!("It is encrypted with a key derived from your database key: keep that key safe, you need it to restore.");
             }

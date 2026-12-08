@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use crate::app::{AdminCredentials, App, SharedApp};
 use crate::config::Config;
 use crate::crypto::{self, Keys};
-use crate::db::{self, Db};
+use crate::db;
 
 const PASSWORD: &str = "correct horse battery staple";
 const BASE: &str = "https://wa.example.com";
@@ -46,19 +46,7 @@ async fn harness_with(tweak: impl FnOnce(&mut Config)) -> Harness {
     tweak(&mut cfg);
     let cfg = Arc::new(cfg);
     let keys = Keys::derive("http test master secret, at least 32 characters");
-    let db = Db::open(&dir.path().join("messages.db"), &keys.messages_db).unwrap();
-    let session_db = crate::wa::open_session_db(&dir.path().join("session.db"), &keys.session_db)
-        .await
-        .unwrap();
-    let media = Arc::new(
-        crate::media::MediaStore::new(dir.path(), keys.media.clone(), keys.url_signing.clone(), BASE.into()).unwrap(),
-    );
     let shutdown = CancellationToken::new();
-    let webhook = crate::webhook::Webhook::disabled();
-    let (wa, _sup) = crate::wa::Wa::start(cfg.clone(), db.clone(), media.clone(), webhook.clone(), session_db, shutdown.clone())
-        .await
-        .unwrap();
-    let policy = Arc::new(crate::policy::Policy::new(cfg.clone(), db.clone(), wa.clone(), media.clone(), webhook));
     let hash = {
         use argon2::password_hash::PasswordHasher;
         argon2::Argon2::default().hash_password(PASSWORD.as_bytes()).unwrap().to_string()
@@ -68,16 +56,11 @@ async fn harness_with(tweak: impl FnOnce(&mut Config)) -> Harness {
         .with_account_name("admin")
         .build()
         .unwrap();
-    let account = Arc::new(crate::app::Account {
-        id: "main".into(),
-        label: "main".into(),
-        db: db.clone(),
-        media,
-        wa,
-        policy,
-    });
     let admin = AdminCredentials { password_hash: Some(hash), totp: Some(totp) };
-    let app = Arc::new(App::new(cfg, db, vec![account], keys, admin, db::now()));
+    // The same start-up path as the server: registry, account "main", runtimes.
+    let app = crate::accounts::bootstrap(cfg, keys, crate::webhook::Webhook::disabled(), admin, shutdown.clone())
+        .await
+        .unwrap();
     let router = crate::web::router(app.clone(), shutdown.clone());
     Harness { _dir: dir, app, router, _shutdown: shutdown }
 }
@@ -156,7 +139,10 @@ async fn obtain_tokens(h: &Harness) -> (String, Value) {
     let (_, _, page3) = send(&h.router, form("/authorize", &[("req", &format!("{req_blob}x")), ("sig", &sig), ("password", PASSWORD), ("totp", &code_now), ("action", "approve")])).await;
     assert!(page3.contains("tampered"));
 
-    let (status, headers, _) = send(&h.router, form("/authorize", &[("req", &req_blob), ("sig", &sig), ("password", PASSWORD), ("totp", &code_now), ("action", "approve")])).await;
+    let (status, _, accounts_page) = send(&h.router, form("/authorize", &[("req", &req_blob), ("sig", &sig), ("password", PASSWORD), ("totp", &code_now), ("action", "approve")])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(accounts_page.contains("Choose WhatsApp accounts"), "{accounts_page}");
+    let (status, headers, _) = choose_accounts(h, &accounts_page, &["main"]).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     let loc = url::Url::parse(headers.get(header::LOCATION).unwrap().to_str().unwrap()).unwrap();
     assert_eq!(loc.host_str(), Some("claude.ai"));
@@ -178,13 +164,80 @@ async fn obtain_tokens(h: &Harness) -> (String, Value) {
     // Fresh code (next TOTP step is not available in a test, so authorize again with the
     // replay counter reset) to complete the happy path.
     h.app.server_db.call(|c| db::kv_set(c, "totp_last_step", "0")).await.unwrap();
-    let (_, headers, _) = send(&h.router, form("/authorize", &[("req", &req_blob), ("sig", &sig), ("password", PASSWORD), ("totp", &code_now), ("action", "approve")])).await;
+    let (_, _, accounts_page) = send(&h.router, form("/authorize", &[("req", &req_blob), ("sig", &sig), ("password", PASSWORD), ("totp", &code_now), ("action", "approve")])).await;
+    let (_, headers, _) = choose_accounts(h, &accounts_page, &["main"]).await;
     let loc = url::Url::parse(headers.get(header::LOCATION).unwrap().to_str().unwrap()).unwrap();
     let code = loc.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
     let (status, headers, body) = send(&h.router, form("/token", &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", REDIRECT), ("client_id", &client_id), ("code_verifier", &verifier)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
     (client_id, serde_json::from_str(&body).unwrap())
+}
+
+fn grab(page: &str, name: &str) -> String {
+    let marker = format!("name=\"{name}\" value=\"");
+    let start = page.find(&marker).unwrap_or_else(|| panic!("no {name} in {page}")) + marker.len();
+    page[start..start + page[start..].find('"').unwrap()].to_string()
+}
+
+/// Submit the consent screen's account-selection step.
+async fn choose_accounts(h: &Harness, page: &str, ids: &[&str]) -> (StatusCode, axum::http::HeaderMap, String) {
+    let (step, sig) = (grab(page, "step"), grab(page, "sig"));
+    let mut pairs = vec![("step".to_string(), step), ("sig".to_string(), sig), ("action".to_string(), "approve".to_string())];
+    for id in ids {
+        pairs.push((format!("acct_{id}"), "1".into()));
+    }
+    let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    send(&h.router, form("/authorize/accounts", &pairs)).await
+}
+
+/// Register a client and run the consent flow granting `ids`; returns the
+/// client id and an access token.
+async fn connect(h: &Harness, ids: &[&str]) -> (String, String) {
+    h.app.server_db.call(|c| db::kv_set(c, "totp_last_step", "0")).await.unwrap();
+    let (_, client) = register(&h.router, REDIRECT, "none").await;
+    let client_id = client["client_id"].as_str().unwrap().to_string();
+    let verifier = crypto::random_token(48);
+    let challenge = crypto::b64url(&<sha2::Sha256 as sha2::Digest>::digest(verifier.as_bytes()));
+    let q = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("response_type", "code"),
+            ("client_id", &client_id),
+            ("redirect_uri", REDIRECT),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ])
+        .finish();
+    let (_, _, page) = send(&h.router, Request::get(format!("/authorize?{q}")).body(Body::empty()).unwrap()).await;
+    let code_now = current_totp(&h.app);
+    let (_, _, page) = send(&h.router, form("/authorize", &[("req", &grab(&page, "req")), ("sig", &grab(&page, "sig")), ("password", PASSWORD), ("totp", &code_now), ("action", "approve")])).await;
+    let (status, headers, body) = choose_accounts(h, &page, ids).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    let loc = url::Url::parse(headers.get(header::LOCATION).unwrap().to_str().unwrap()).unwrap();
+    let code = loc.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+    let (status, _, body) = send(&h.router, form("/token", &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", REDIRECT), ("client_id", &client_id), ("code_verifier", &verifier)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tokens: Value = serde_json::from_str(&body).unwrap();
+    (client_id, tokens["access_token"].as_str().unwrap().to_string())
+}
+
+/// Sign in to the dashboard; returns the session cookie and CSRF token.
+async fn admin_login(h: &Harness) -> (String, String) {
+    h.app.server_db.call(|c| db::kv_set(c, "totp_last_step", "0")).await.unwrap();
+    let code = current_totp(&h.app);
+    let (status, headers, _) = send(&h.router, form("/admin/login", &[("password", PASSWORD), ("totp", &code)])).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
+    let (_, _, page) = send(&h.router, Request::get("/admin/accounts").header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await;
+    let marker = "name=csrf value=\"";
+    let start = page.find(marker).unwrap() + marker.len();
+    let csrf = page[start..start + page[start..].find('"').unwrap()].to_string();
+    (cookie, csrf)
+}
+
+fn with_cookie(mut req: Request<Body>, cookie: &str) -> Request<Body> {
+    req.headers_mut().insert(header::COOKIE, cookie.parse().unwrap());
+    req
 }
 
 async fn mcp(router: &Router, token: &str, session: Option<&str>, body: Value) -> (StatusCode, axum::http::HeaderMap, Value) {
@@ -297,7 +350,7 @@ async fn oauth_flow_mcp_tools_and_policies() {
     let mut names: Vec<String> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
     names.sort();
     // mark_read is not offered unless policy.allow_mark_read is enabled.
-    assert_eq!(names, ["download_media", "list_chats", "read_chat", "search_contacts", "search_messages", "send_file", "send_message"]);
+    assert_eq!(names, ["download_media", "list_accounts", "list_chats", "read_chat", "search_contacts", "search_messages", "send_file", "send_message"]);
     let (err, text) = call_tool(&h.router, &access, &session, "mark_read", json!({"chat": "+15550001111"})).await;
     assert!(err || text.contains("not found") || text.contains("disabled") || text.contains("Unknown"), "{text}");
 
@@ -447,4 +500,268 @@ async fn admin_can_be_moved_off_the_public_listener() {
     let (status, _, _) = send(&admin, Request::post("/mcp").body(Body::from("{}")).unwrap()).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "MCP is not served on the admin listener");
     assert_eq!(h.app.cfg.admin_base_url(), "https://box.tailnet.ts.net:8446");
+}
+
+/// Seed one direct-chat message into an account.
+async fn seed(acct: &crate::app::Account, chat: &str, id: &str, text: &str) {
+    let (chat, id, text) = (chat.to_string(), id.to_string(), text.to_string());
+    acct.db
+        .call(move |c| {
+            db::insert_message(c, &db::NewMessage {
+                chat_jid: chat.clone(),
+                id,
+                sender_jid: Some(chat),
+                ts: 1_700_000_000,
+                kind: "text".into(),
+                text: Some(text),
+                source: "live".into(),
+                ..Default::default()
+            })
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn consent_requires_choosing_accounts() {
+    let h = harness().await;
+    let work = h.app.add_account("work", "test").await.unwrap();
+    let (_, client) = register(&h.router, REDIRECT, "none").await;
+    let client_id = client["client_id"].as_str().unwrap().to_string();
+    let challenge = crypto::b64url(&<sha2::Sha256 as sha2::Digest>::digest(b"verifier-verifier-verifier-verifier-verifier"));
+    let q = format!("response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&state=st", url::form_urlencoded::byte_serialize(REDIRECT.as_bytes()).collect::<String>());
+    let (_, _, page) = send(&h.router, Request::get(format!("/authorize?{q}")).body(Body::empty()).unwrap()).await;
+    let code_now = current_totp(&h.app);
+    let (status, headers, page) = send(&h.router, form("/authorize", &[("req", &grab(&page, "req")), ("sig", &grab(&page, "sig")), ("password", PASSWORD), ("totp", &code_now), ("action", "approve")])).await;
+    // Password + TOTP alone issue no code: the account step comes first.
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get(header::LOCATION).is_none());
+    assert!(page.contains("Choose WhatsApp accounts"));
+    assert!(page.contains("acct_main") && page.contains(&format!("acct_{}", work.id)), "{page}");
+    assert!(page.contains("needs_pairing"), "state is shown: {page}");
+    assert!(!page.contains(" checked"), "nothing is preselected with several accounts");
+
+    // At least one account is required (and the step stays usable).
+    let (status, _, again) = choose_accounts(&h, &page, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(again.contains("Select at least one account"));
+    // A tampered step is refused.
+    let (_, _, bad) = send(&h.router, form("/authorize/accounts", &[("step", &format!("{}x", grab(&page, "step"))), ("sig", &grab(&page, "sig")), ("acct_main", "1")])).await;
+    assert!(bad.contains("tampered"));
+    // Unknown account ids are ignored.
+    let (status, _, again) = choose_accounts(&h, &page, &["nope"]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(again.contains("Select at least one account"));
+
+    let (status, headers, _) = choose_accounts(&h, &page, &[&work.id]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let loc = url::Url::parse(headers.get(header::LOCATION).unwrap().to_str().unwrap()).unwrap();
+    assert!(loc.query_pairs().any(|(k, v)| k == "code" && v.starts_with("wam_ac_")));
+    assert!(loc.query_pairs().any(|(k, v)| k == "state" && v == "st"));
+    let id = client_id.clone();
+    let grants = h.app.server_db.call(move |c| crate::accounts::client_accounts(c, &id)).await.unwrap();
+    assert_eq!(grants, vec![work.id.clone()]);
+    let audit = h.app.server_db.call(|c| db::recent_audit(c, 10)).await.unwrap();
+    assert!(audit.iter().any(|a| a.action == "oauth_authorize" && a.detail.as_deref().unwrap_or("").contains(&work.id)));
+
+    // The step is single use.
+    let (_, _, replay) = choose_accounts(&h, &page, &["main"]).await;
+    assert!(replay.contains("already used"), "{replay}");
+
+    // Denying at the account step reports access_denied to the client.
+    h.app.server_db.call(|c| db::kv_set(c, "totp_last_step", "0")).await.unwrap();
+    let (_, _, page) = send(&h.router, Request::get(format!("/authorize?{q}")).body(Body::empty()).unwrap()).await;
+    let (_, _, page) = send(&h.router, form("/authorize", &[("req", &grab(&page, "req")), ("sig", &grab(&page, "sig")), ("password", PASSWORD), ("totp", &current_totp(&h.app)), ("action", "approve")])).await;
+    let (status, headers, _) = send(&h.router, form("/authorize/accounts", &[("step", &grab(&page, "step")), ("sig", &grab(&page, "sig")), ("action", "deny")])).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(headers.get(header::LOCATION).unwrap().to_str().unwrap().contains("error=access_denied"));
+}
+
+#[tokio::test]
+async fn accounts_are_isolated_per_connection() {
+    let h = harness().await;
+    let main = h.acct();
+    let work = h.app.add_account("work", "test").await.unwrap();
+    seed(&main, "15550001111@s.whatsapp.net", "A1", "personal secret").await;
+    seed(&work, "15550002222@s.whatsapp.net", "B1", "work roadmap").await;
+
+    // Connection 1 may use only "main".
+    let (client_a, token_a) = connect(&h, &["main"]).await;
+    let sa = mcp_session(&h.router, &token_a).await;
+    let (err, text) = call_tool(&h.router, &token_a, &sa, "list_accounts", json!({})).await;
+    assert!(!err && text.contains("account=\"main\"") && !text.contains("work"), "{text}");
+    let (_, text) = call_tool(&h.router, &token_a, &sa, "list_chats", json!({})).await;
+    assert!(text.contains("15550001111") && !text.contains("15550002222"), "{text}");
+    let (_, text) = call_tool(&h.router, &token_a, &sa, "search_messages", json!({"query": "roadmap"})).await;
+    assert!(text.contains("No matching messages"), "{text}");
+    // Naming the other account does not help.
+    for (tool, args) in [
+        ("read_chat", json!({"chat": "+15550002222", "account": "work"})),
+        ("list_chats", json!({"account": "work"})),
+        ("search_messages", json!({"query": "roadmap", "account": "work"})),
+        ("search_contacts", json!({"query": "5555", "account": &work.id})),
+        ("send_message", json!({"to": "+15550002222", "text": "hi", "account": "work"})),
+        ("download_media", json!({"message_id": "B1", "account": "work"})),
+    ] {
+        let (err, text) = call_tool(&h.router, &token_a, &sa, tool, args).await;
+        assert!(err && text.contains("no access to a WhatsApp account named"), "{tool}: {text}");
+    }
+    let audit = work.db.call(|c| db::recent_audit(c, 10)).await.unwrap();
+    assert!(audit.is_empty(), "nothing was attempted on the other account: {audit:?}");
+
+    // Connection 2 may use both: listing aggregates, single-chat tools need `account`.
+    let (_, token_b) = connect(&h, &["main", &work.id]).await;
+    let sb = mcp_session(&h.router, &token_b).await;
+    let (_, text) = call_tool(&h.router, &token_b, &sb, "list_chats", json!({})).await;
+    assert!(text.contains("=== WhatsApp account: main") && text.contains("=== WhatsApp account: work"), "{text}");
+    assert!(text.contains("15550001111") && text.contains("15550002222"), "{text}");
+    assert!(text.find("15550001111").unwrap() < text.find("=== WhatsApp account: work").unwrap(), "chats under their account: {text}");
+    let (_, text) = call_tool(&h.router, &token_b, &sb, "search_messages", json!({"query": "roadmap"})).await;
+    assert!(text.contains("«roadmap»") && text.contains("=== WhatsApp account: work"), "{text}");
+    let (err, text) = call_tool(&h.router, &token_b, &sb, "read_chat", json!({"chat": "+15550002222"})).await;
+    assert!(err && text.contains("pass `account`"), "{text}");
+    let (err, text) = call_tool(&h.router, &token_b, &sb, "read_chat", json!({"chat": "+15550002222", "account": "WORK"})).await;
+    assert!(!err && text.contains("work roadmap"), "{text}");
+    let (_, text) = call_tool(&h.router, &token_b, &sb, "list_chats", json!({"account": "main"})).await;
+    assert!(!text.contains("=== WhatsApp account") && !text.contains("15550002222"), "{text}");
+
+    // Grant changes apply to the next call; no grant means no data at all.
+    let id = client_a.clone();
+    let wid = work.id.clone();
+    h.app.server_db.call(move |c| crate::accounts::set_client_accounts(c, &id, &[wid])).await.unwrap();
+    let (_, text) = call_tool(&h.router, &token_a, &sa, "list_chats", json!({})).await;
+    assert!(text.contains("15550002222") && !text.contains("15550001111"), "{text}");
+    let id = client_a.clone();
+    h.app.server_db.call(move |c| crate::accounts::set_client_accounts(c, &id, &[])).await.unwrap();
+    for (tool, args) in [
+        ("list_chats", json!({})),
+        ("list_accounts", json!({})),
+        ("search_messages", json!({"query": "secret"})),
+        ("send_message", json!({"to": "+15550001111", "text": "hi"})),
+    ] {
+        let (err, text) = call_tool(&h.router, &token_a, &sa, tool, args).await;
+        assert!(err && text.contains("not been granted access to any WhatsApp account"), "{tool}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn media_links_are_bound_to_their_account() {
+    let h = harness().await;
+    let main = h.acct();
+    let work = h.app.add_account("work", "test").await.unwrap();
+    let (path, _) = work.media.put(b"work file".to_vec()).await.unwrap();
+    let rowid = work
+        .db
+        .call(move |c| {
+            let rowid = db::insert_message(c, &db::NewMessage {
+                chat_jid: "15550002222@s.whatsapp.net".into(),
+                id: "D1".into(),
+                ts: 1,
+                kind: "document".into(),
+                media_mime: Some("application/pdf".into()),
+                media_status: Some("pending".into()),
+                source: "live".into(),
+                ..Default::default()
+            })?
+            .unwrap();
+            db::set_media_result(c, rowid, "downloaded", Some(&path), None, Some(9), None)?;
+            Ok(rowid)
+        })
+        .await
+        .unwrap();
+    let (url, _) = work.media.signed_url(rowid, 300);
+    assert!(url.starts_with(&format!("{BASE}/media/{}/{rowid}?", work.id)), "{url}");
+    let path = url.strip_prefix(BASE).unwrap().to_string();
+    let (status, _, body) = send(&h.router, Request::get(&path).body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "work file");
+    // The same signature does not open the same row id in another account.
+    let other = path.replace(&format!("/media/{}/", work.id), &format!("/media/{}/", main.id));
+    let (status, _, _) = send(&h.router, Request::get(&other).body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let unknown = path.replace(&format!("/media/{}/", work.id), "/media/nobody/");
+    let (status, _, _) = send(&h.router, Request::get(&unknown).body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_manages_accounts_and_connection_access() {
+    let h = harness().await;
+    let (cookie, csrf) = admin_login(&h).await;
+
+    // Add an account: it starts unpaired and becomes the selected one.
+    let (status, headers, _) = send(&h.router, with_cookie(form("/admin/accounts", &[("csrf", &csrf), ("label", "work")]), &cookie)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let work = h.app.all_accounts().into_iter().find(|a| a.label == "work").expect("added");
+    let selected = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
+    assert_eq!(selected, format!("wamcp_account={}", work.id));
+    let both = format!("{cookie}; {selected}");
+    let (_, _, page) = send(&h.router, with_cookie(Request::get("/admin").body(Body::empty()).unwrap(), &both)).await;
+    assert!(page.contains("<h1>work") && page.contains("Show QR code"), "pairing for the new account: {page}");
+    assert!(work.wa.status().state != crate::wa::ConnState::Connected);
+    // Duplicate names are refused.
+    let (_, _, page) = send(&h.router, with_cookie(form("/admin/accounts", &[("csrf", &csrf), ("label", "WORK")]), &cookie)).await;
+    assert!(page.contains("already exists"), "{page}");
+
+    // ?account= switches the per-account pages.
+    let (status, headers, _) = send(&h.router, with_cookie(Request::get("/admin/allowlist?account=main").body(Body::empty()).unwrap(), &cookie)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/admin/allowlist");
+    assert!(headers.get(header::SET_COOKIE).unwrap().to_str().unwrap().starts_with("wamcp_account=main;"));
+
+    // Group switch acts on the selected account only.
+    let (status, _, _) = send(&h.router, with_cookie(form("/admin/groups", &[("csrf", &csrf), ("enabled", "0")]), &both)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(!crate::policy::groups_enabled(&work.db, &h.app.cfg).await);
+    assert!(crate::policy::groups_enabled(&h.acct().db, &h.app.cfg).await);
+
+    // Connected apps: grant a connection the new account.
+    let (client_id, _) = connect(&h, &["main"]).await;
+    let (_, _, page) = send(&h.router, with_cookie(Request::get("/admin/clients").body(Body::empty()).unwrap(), &cookie)).await;
+    assert!(page.contains(&format!("acct_{}", work.id)) && page.contains("acct_main\" value=1 style=\"display:inline;width:auto\" checked"), "{page}");
+    let uri = format!("/admin/clients/{client_id}/accounts");
+    let field = format!("acct_{}", work.id);
+    let (status, _, _) = send(&h.router, with_cookie(form(&uri, &[("csrf", &csrf), (&field, "1")]), &cookie)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let id = client_id.clone();
+    let grants = h.app.server_db.call(move |c| crate::accounts::client_accounts(c, &id)).await.unwrap();
+    assert_eq!(grants, vec![work.id.clone()]);
+    let (status, _, _) = send(&h.router, with_cookie(form(&uri, &[("csrf", "wrong"), (&field, "1")]), &cookie)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Rename.
+    let uri = format!("/admin/accounts/{}/rename", work.id);
+    let (status, _, _) = send(&h.router, with_cookie(form(&uri, &[("csrf", &csrf), ("label", "office")]), &cookie)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(h.app.account_by_id(&work.id).unwrap().label, "office");
+
+    // Remove: needs the exact name, then deletes the account's data and grants.
+    let dir = crate::accounts::account_dir(&h.app.cfg.storage.data_dir, &work.id);
+    assert!(dir.join("messages.db").exists());
+    let uri = format!("/admin/accounts/{}/remove", work.id);
+    let (_, _, page) = send(&h.router, with_cookie(form(&uri, &[("csrf", &csrf), ("confirm", "work")]), &cookie)).await;
+    assert!(page.contains("Type the account name"), "{page}");
+    assert!(h.app.account_by_id(&work.id).is_some());
+    let (status, _, _) = send(&h.router, with_cookie(form(&uri, &[("csrf", &csrf), ("confirm", "office")]), &cookie)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(h.app.account_by_id(&work.id).is_none());
+    assert!(!dir.exists(), "account data deleted");
+    let id = client_id.clone();
+    let grants = h.app.server_db.call(move |c| crate::accounts::client_accounts(c, &id)).await.unwrap();
+    assert!(grants.is_empty());
+    let rows = h.app.account_rows().await;
+    assert_eq!(rows.len(), 1);
+    // The stale selection falls back to the remaining account.
+    let (_, _, page) = send(&h.router, with_cookie(Request::get("/admin").body(Body::empty()).unwrap(), &both)).await;
+    assert!(page.contains("<h1>main"), "{page}");
+    let audit = h.app.server_db.call(|c| db::recent_audit(c, 20)).await.unwrap();
+    for action in ["account_add", "account_rename", "account_remove", "client_accounts"] {
+        assert!(audit.iter().any(|a| a.action == action), "{action} audited");
+    }
+
+    // /health lists the accounts (ids and states only: it is public).
+    let (_, _, body) = send(&h.router, Request::get("/health").body(Body::empty()).unwrap()).await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(v["accounts"][0]["id"], "main");
 }

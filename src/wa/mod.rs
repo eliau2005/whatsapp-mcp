@@ -40,6 +40,21 @@ pub enum ConnState {
     LoggedOut,
 }
 
+impl ConnState {
+    /// The state as shown to people (`needs_pairing`, `connected`, ...).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::NeedsPairing => "needs_pairing",
+            Self::Pairing => "pairing",
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Disconnected => "disconnected",
+            Self::LoggedOut => "logged_out",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaStatus {
     pub state: ConnState,
@@ -230,6 +245,11 @@ impl Wa {
 
     pub fn status(&self) -> WaStatus {
         self.inner.status.borrow().clone()
+    }
+
+    /// Follow status changes.
+    pub fn subscribe(&self) -> watch::Receiver<WaStatus> {
+        self.inner.status.subscribe()
     }
 
     pub async fn start_qr_pairing(&self) -> Result<()> {
@@ -1072,6 +1092,7 @@ impl Inner {
                 let mut up = contact_base(&jid);
                 up.full_name = a.full_name.clone();
                 up.first_name = a.first_name.clone();
+                up.username = a.username.clone();
                 if let Some(lid) = a.lid_jid.as_deref() {
                     up.lid = lid.split('@').next().map(str::to_string);
                 }
@@ -1284,6 +1305,8 @@ impl Inner {
         if !src.is_from_me {
             let mut up = contact_base(&sender);
             up.push_name = Some(push_name.clone()).filter(|p| !p.is_empty());
+            // Business senders carry their verified business name.
+            up.business_name = info.verified_name.as_ref().and_then(|v| v.name.clone());
             self.db.call(move |c| db::upsert_contact(c, &up)).await?;
         }
 
@@ -1378,6 +1401,9 @@ impl Inner {
                 for (jid, _unread, archived, ts) in &batch.chat_meta {
                     db::set_chat_meta(&tx, jid, None, *archived, *ts)?;
                 }
+                for c in &batch.name_hints {
+                    db::fill_contact_names(&tx, c)?;
+                }
                 for c in &batch.contacts {
                     db::upsert_contact(&tx, c)?;
                 }
@@ -1421,16 +1447,7 @@ fn lid_pn_pair(a: &str, b: &str) -> Option<(String, String)> {
 }
 
 fn contact_base(jid: &str) -> db::ContactUpdate {
-    let mut c = db::ContactUpdate {
-        jid: jid.to_string(),
-        ..Default::default()
-    };
-    if let Some(user) = jid.strip_suffix("@s.whatsapp.net") {
-        c.phone = Some(user.to_string());
-    } else if let Some(user) = jid.strip_suffix("@lid") {
-        c.lid = Some(user.to_string());
-    }
-    c
+    db::ContactUpdate::for_jid(jid)
 }
 
 /// (chat jid, unread count, archived, last activity timestamp)
@@ -1440,9 +1457,17 @@ type ChatMeta = (String, Option<i64>, Option<bool>, Option<i64>);
 struct HistoryBatch {
     chat_names: Vec<(String, String)>,
     chat_meta: Vec<ChatMeta>,
+    /// Current names (push names list, address book): replace known ones.
     contacts: Vec<db::ContactUpdate>,
+    /// Possibly stale names (seen on old messages, conversation display
+    /// names): only fill names that are missing.
+    name_hints: Vec<db::ContactUpdate>,
     lid_pn: Vec<(String, String)>,
     messages: Vec<NewMessage>,
+}
+
+fn nonempty(s: &Option<String>) -> Option<String> {
+    s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 fn bare_jid(s: &str) -> Option<String> {
@@ -1466,6 +1491,8 @@ fn build_history_batch(
     max_media: u64,
 ) -> HistoryBatch {
     let mut b = HistoryBatch::default();
+    // Latest name seen per sender on this chunk's messages.
+    let mut sender_names: std::collections::HashMap<String, (i64, db::ContactUpdate)> = Default::default();
     for p in &hs.pushnames {
         if let (Some(id), Some(name)) = (p.id.as_deref().and_then(bare_jid), p.pushname.clone()) {
             let mut c = contact_base(&id);
@@ -1484,13 +1511,49 @@ fn build_history_batch(
             b.lid_pn.push((lid, pn));
         }
     }
+    // Address-book entries sent inline with the history (names the owner saved).
+    for ic in &hs.inline_contacts {
+        let pn = ic.pn_jid.as_deref().and_then(bare_jid).filter(|j| j.ends_with("@s.whatsapp.net"));
+        let lid = ic.lid_jid.as_deref().and_then(bare_jid).filter(|j| j.ends_with("@lid"));
+        let Some(jid) = pn.clone().or(lid.clone()) else { continue };
+        let mut c = contact_base(&jid);
+        if let (Some(pn), Some(lid)) = (&pn, &lid) {
+            c.lid = lid.split('@').next().map(str::to_string);
+            b.lid_pn.push((lid.clone(), pn.clone()));
+        }
+        c.full_name = nonempty(&ic.full_name);
+        c.first_name = nonempty(&ic.first_name);
+        c.username = nonempty(&ic.username);
+        b.contacts.push(c);
+    }
     for conv in &hs.conversations {
         let Some(chat) = bare_jid(&conv.id) else { continue };
         if !storable_chat(&chat) {
             continue;
         }
-        if let Some(name) = conv.name.clone().filter(|n| !n.is_empty()) {
-            b.chat_names.push((chat.clone(), name));
+        let is_group = chat.ends_with("@g.us");
+        // A person's chat names its other identity (LID <-> phone number).
+        if !is_group {
+            for other in [conv.pn_jid.as_deref(), conv.lid_jid.as_deref()].into_iter().flatten() {
+                if let Some(pair) = bare_jid(other).and_then(|o| lid_pn_pair(&chat, &o)) {
+                    b.lid_pn.push((format!("{}@lid", pair.0), format!("{}@s.whatsapp.net", pair.1)));
+                }
+            }
+        }
+        match nonempty(&conv.name) {
+            Some(name) => b.chat_names.push((chat.clone(), name)),
+            None if is_group => {
+                if let Some(name) = nonempty(&conv.display_name) {
+                    b.chat_names.push((chat.clone(), name));
+                }
+            }
+            None => {}
+        }
+        if !is_group && (nonempty(&conv.display_name).is_some() || nonempty(&conv.username).is_some()) {
+            let mut c = contact_base(&chat);
+            c.push_name = nonempty(&conv.display_name);
+            c.username = nonempty(&conv.username);
+            b.name_hints.push(c);
         }
         b.chat_meta.push((
             chat.clone(),
@@ -1516,6 +1579,18 @@ fn build_history_batch(
             } else {
                 Some(chat.clone())
             };
+            // The sender's name as of this message (profile / verified business name).
+            let ts = w.message_timestamp.unwrap_or(0) as i64;
+            if !from_me
+                && let Some(s) = &sender
+                && (nonempty(&w.push_name).is_some() || nonempty(&w.verified_biz_name).is_some())
+                && sender_names.get(s).is_none_or(|(seen, _)| *seen < ts)
+            {
+                let mut c = contact_base(s);
+                c.push_name = nonempty(&w.push_name);
+                c.business_name = nonempty(&w.verified_biz_name);
+                sender_names.insert(s.clone(), (ts, c));
+            }
             let content = match convert::extract(msg) {
                 Extracted::Message(c) => c,
                 _ => continue,
@@ -1540,7 +1615,7 @@ fn build_history_batch(
                     w.push_name.clone().filter(|p| !p.is_empty())
                 },
                 from_me,
-                ts: w.message_timestamp.unwrap_or(0) as i64,
+                ts,
                 kind: content.kind.into(),
                 text: content.text,
                 quoted_id: content.quoted_id,
@@ -1554,6 +1629,7 @@ fn build_history_batch(
             });
         }
     }
+    b.name_hints.extend(sender_names.into_values().map(|(_, c)| c));
     b
 }
 
@@ -1623,5 +1699,92 @@ mod tests {
         assert_eq!(b.messages[0].sender_jid.as_deref(), Some("15550001111@s.whatsapp.net"));
         assert_eq!(b.chat_names, vec![("15550001111@s.whatsapp.net".into(), "Alice".into())]);
         assert_eq!(b.chat_meta[0].1, Some(2));
+        // The sender's name on the message is kept as a gap-filling hint.
+        assert_eq!(b.name_hints.len(), 1);
+        assert_eq!(b.name_hints[0].push_name.as_deref(), Some("Alice P"));
+    }
+
+    fn history_msg(id: &str, from: &str, ts: u64, push: Option<&str>, biz: Option<&str>) -> wa::HistorySyncMsg {
+        let mut hm = wa::HistorySyncMsg::default();
+        hm.message = MessageField::some({
+            let mut w = wa::WebMessageInfo::default();
+            w.key = MessageField::some({
+                let mut k = wa::MessageKey::default();
+                k.id = Some(id.into());
+                k.remote_jid = Some(from.into());
+                k.from_me = Some(false);
+                k
+            });
+            w.message = MessageField::some(wa::Message::text("x"));
+            w.message_timestamp = Some(ts);
+            w.push_name = push.map(str::to_string);
+            w.verified_biz_name = biz.map(str::to_string);
+            w
+        });
+        hm
+    }
+
+    #[test]
+    fn history_batch_collects_every_name_source() {
+        let mut hs = wa::HistorySync::default();
+        // Address book entry sent inline, with both identities.
+        let mut ic = wa::InlineContact::default();
+        ic.pn_jid = Some("15550002222@s.whatsapp.net".into());
+        ic.lid_jid = Some("4444@lid".into());
+        ic.full_name = Some("Dana Cohen".into());
+        ic.username = Some("dana".into());
+        hs.inline_contacts.push(ic);
+        // A LID-keyed conversation naming its phone number, with a display name.
+        let mut conv = wa::Conversation::default();
+        conv.id = "5555@lid".into();
+        conv.pn_jid = Some("15550003333@s.whatsapp.net".into());
+        conv.display_name = Some("Yossi".into());
+        conv.username = Some("yossi.b".into());
+        conv.messages.push(history_msg("A", "5555@lid", 10, Some("Yossi old"), None));
+        conv.messages.push(history_msg("B", "5555@lid", 20, Some("Yossi new"), Some("Yossi Ltd")));
+        hs.conversations.push(conv);
+        // A group known only by display name.
+        let mut group = wa::Conversation::default();
+        group.id = "120363000000000001@g.us".into();
+        group.display_name = Some("Family".into());
+        hs.conversations.push(group);
+
+        let b = build_history_batch(&hs, None, false, 0);
+        assert!(b.lid_pn.contains(&("4444@lid".into(), "15550002222@s.whatsapp.net".into())));
+        assert!(b.lid_pn.contains(&("5555@lid".into(), "15550003333@s.whatsapp.net".into())));
+        let dana = b.contacts.iter().find(|c| c.jid == "15550002222@s.whatsapp.net").unwrap();
+        assert_eq!((dana.full_name.as_deref(), dana.username.as_deref(), dana.lid.as_deref()), (Some("Dana Cohen"), Some("dana"), Some("4444")));
+        assert!(b.chat_names.contains(&("120363000000000001@g.us".into(), "Family".into())));
+        let conv_hint = b.name_hints.iter().find(|c| c.username.is_some()).unwrap();
+        assert_eq!((conv_hint.jid.as_str(), conv_hint.push_name.as_deref()), ("5555@lid", Some("Yossi")));
+        let msg_hint = b.name_hints.iter().find(|c| c.business_name.is_some()).unwrap();
+        assert_eq!((msg_hint.push_name.as_deref(), msg_hint.business_name.as_deref()), (Some("Yossi new"), Some("Yossi Ltd")), "latest message wins");
+        assert_eq!(b.name_hints.len(), 2, "one hint per sender");
+
+        // Stored: the LID chat lands on the phone-number chat with a name.
+        let dir = tempfile::tempdir().unwrap();
+        let keys = crate::crypto::Keys::derive("history names master secret, long enough!");
+        let db = Db::open(&dir.path().join("m.db"), &keys.messages_db).unwrap();
+        db.with(|c| {
+            let tx = c.transaction()?;
+            for (lid, pn) in &b.lid_pn {
+                db::record_lid_mapping(&tx, lid.strip_suffix("@lid").unwrap(), pn.strip_suffix("@s.whatsapp.net").unwrap())?;
+            }
+            for c in &b.name_hints {
+                db::fill_contact_names(&tx, c)?;
+            }
+            for c in &b.contacts {
+                db::upsert_contact(&tx, c)?;
+            }
+            for m in &b.messages {
+                db::insert_message(&tx, m)?;
+            }
+            tx.commit()?;
+            let chat = db::get_chat(c, "15550003333@s.whatsapp.net")?.unwrap();
+            assert_eq!(chat.jid, "15550003333@s.whatsapp.net");
+            assert_eq!(chat.name.as_deref(), Some("Yossi Ltd"), "business name outranks push names");
+            Ok(())
+        })
+        .unwrap();
     }
 }

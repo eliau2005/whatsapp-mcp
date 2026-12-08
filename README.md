@@ -4,8 +4,10 @@ A self-hosted [Model Context Protocol](https://modelcontextprotocol.io) server t
 read, search and send messages on **your own WhatsApp account**, built in Rust as a single binary
 (and a small, non-root Docker image).
 
-- **WhatsApp**: one linked device via [`whatsapp-rust`](https://github.com/oxidezap/whatsapp-rust),
-  paired by QR code or pairing code from the CLI or the admin dashboard.
+- **WhatsApp**: one or more accounts (each a linked device) via
+  [`whatsapp-rust`](https://github.com/oxidezap/whatsapp-rust), paired by QR code or pairing code from
+  the CLI or the admin dashboard. Accounts are **strictly isolated**: separate encrypted storage with
+  separate keys, and each Claude connection only sees the accounts you granted it.
 - **Storage**: every incoming and outgoing message in SQLite with an **FTS5** full-text index. Media
   is downloaded and decrypted the moment it arrives, since WhatsApp media links expire.
 - **Encryption at rest**: both databases use **SQLCipher**, and media files use XChaCha20-Poly1305. All
@@ -32,7 +34,7 @@ Claude (Anthropic cloud) ──HTTPS──▶ your reverse proxy / tunnel ──
                                                                      ├── /mcp            MCP (OAuth bearer)
                                                                      ├── /authorize ...  OAuth 2.1 + DCR
                                                                      ├── /admin          dashboard (password + TOTP)
-                                                                     ├── /media/{id}     signed, short-lived downloads
+                                                                     ├── /media/{acct}/{id} signed, short-lived downloads
                                                                      └── /health
                                        whatsapp-mcp ──WebSocket──▶ WhatsApp servers (as a linked device)
 ```
@@ -70,7 +72,7 @@ Then:
    WhatsApp sends your recent history once, right after linking, and it is stored automatically.
 2. **Connect Claude**: in Claude, go to Settings → Connectors → *Add custom connector* and enter
    `https://<host>/mcp`. Claude registers itself, and you approve on the consent screen with your
-   password + TOTP code.
+   password + TOTP code, then choose which WhatsApp account(s) this connection may use.
 
 **Keeping the dashboard private.** Claude only needs `/mcp` and the OAuth endpoints to be public.
 To keep `/admin` off the internet, set `server.admin_listen` (e.g. `127.0.0.1:8092`) and
@@ -107,10 +109,45 @@ Run it as an unprivileged user (e.g. a systemd unit with `User=whatsapp-mcp`, `D
 | `send_message` | Send text, optionally as a reply to a message. |
 | `send_file` | Send an image / video / audio / document given as **base64** or a **URL**. URL fetching is SSRF-protected. |
 | `download_media` | **Images** come back directly as image content. Other files come back as a **signed URL** valid for `media.signed_url_ttl_secs` (default 5 min). |
+| `list_accounts` | The WhatsApp accounts this connection may use (name, phone number, state). |
 | `mark_read` | Send read receipts for specific messages or everything unread in a chat. **Disabled by default** (`policy.allow_mark_read`): the tool isn't offered to Claude unless you enable it, so reading chats through Claude never turns your blue ticks on. |
 
 Recipients can be given as `+15551234567`, `15551234567`, or a JID (`...@s.whatsapp.net`, `...@g.us`,
 `...@lid`).
+
+Every tool takes an optional `account` (account name, id or phone number). With access to a single
+account it can be omitted. With several, `list_chats`, `search_messages` and `search_contacts` cover
+all of them when it is omitted (one clearly labelled section per account); every other tool asks for
+it.
+
+Chat names come from (in order): the saved chat name or group subject; the contact's address-book,
+business, WhatsApp profile name or username (also for chats still keyed by a LID that a contact
+knows); and finally the push name on the person's own messages in that chat or in any group. History
+sync feeds all of these (push names list, inline address-book contacts, each conversation's display
+name/username and its phone-number/LID pair, the push name and verified business name on history
+messages), as do contact sync actions and live messages.
+
+## Multiple WhatsApp accounts
+
+- **Add** an account in the dashboard (**/admin/accounts** → *Add account*, then pair it by QR code
+  or pairing code on its page) or with `whatsapp-mcp pair --new-account work [--phone +1555…]`.
+  Rename it or remove it there too; removing asks you to type its name, logs the device out and
+  **deletes all of its data**.
+- **Per-account settings**: the account bar on the dashboard pages (status/pairing, group switch,
+  approvals, allowlist, audit) selects which account they act on. CLI commands take
+  `--account <name|id|phone>` (`pair`, `status`, `groups`, `allowlist`).
+- **Which accounts a connection sees**: when you connect Claude, after the password + TOTP step the
+  consent screen asks which accounts to allow (at least one). Change it any time under **Connected
+  apps** (checkboxes per app); it applies to the connection's next tool call. A connection without
+  any granted account sees no WhatsApp data at all.
+- **Storage**: `<data_dir>/server.db` holds the account registry, OAuth clients/tokens, admin
+  sessions, the per-connection grants and server-level audit; each account lives in
+  `<data_dir>/accounts/<id>/` (`messages.db`, `session.db`, `media/`, `staging/`), encrypted with keys
+  derived for that account id only.
+- **Upgrading** from a single-account version is automatic: on first start the old `messages.db`,
+  `session.db`, `media/` and `staging/` move into `accounts/main/` as the account **main** (keeping
+  their keys), OAuth clients and tokens move to `server.db`, and every existing connection keeps
+  access to *main*. The migration is idempotent and resumes if interrupted. Take a backup first.
 
 ## Security model
 
@@ -146,20 +183,22 @@ into separate keys for the message database, the WhatsApp session database (Sign
 files, URL signing, form signing and backups. Lose the key and the data is unrecoverable; leak it
 and the data is readable. Supply it via a secret file, not the config file.
 
-**Media links** are HMAC-signed, expire after a few minutes, are served as attachments with a
+**Media links** are HMAC-signed and bound to their account (`/media/<account>/<id>`), expire after a few minutes, are served as attachments with a
 sandboxing CSP, and never render active content (HTML/SVG) on the server's origin.
 
 ## Operations
 
-- **Health**: `GET /health` returns `200` while the process and database are fine. The JSON includes
-  the WhatsApp state (`connected`, `disconnected`, `needs_pairing`, `logged_out`, …).
-  `GET /health?require_connected=1` returns `503` unless WhatsApp is connected. The Docker image
+- **Health**: `GET /health` returns `200` while the process and databases are fine. The JSON lists
+  every account (`accounts`: id and WhatsApp state — `connected`, `disconnected`, `needs_pairing`,
+  `logged_out`, …; no names or numbers, the endpoint is public) and repeats the first one as `whatsapp`.
+  `GET /health?require_connected=1` returns `503` unless every account is connected. The Docker image
   health check runs `whatsapp-mcp healthcheck`.
 - **Reconnects**: the client retries with exponential backoff and jitter (`whatsapp.reconnect_*`). If
   WhatsApp logs the device out, the session keys are wiped and the server waits for re-pairing.
 - **Webhook** (`webhook.url`): JSON POSTs for `disconnected` (after `disconnect_grace_secs`),
   `reconnected`, `logged_out` (re-pairing required), `pairing_required`, `paired`, `temporary_ban`,
-  `stream_replaced`, `client_outdated` and `approval_required`. The body has `text`/`content` fields,
+  `stream_replaced`, `client_outdated` and `approval_required`. Each names its account (text prefix
+  `[whatsapp-mcp · <name>]` and an `account: {id, label}` field). The body has `text`/`content` fields,
   so Slack- and Discord-style incoming webhooks render it as-is. With `webhook.secret` set, verify
   `X-WAMCP-Signature: sha256=hex(HMAC_SHA256(secret, X-WAMCP-Timestamp + "." + body))`.
 - **Backups**:
@@ -169,9 +208,12 @@ sandboxing CSP, and never render active content (HTML/SVG) on the server's origi
   # restore (server stopped):
   docker compose run --rm whatsapp-mcp backup restore /data/backups/<file>.wamcp --force
   ```
-  A backup holds consistent SQLCipher snapshots of both databases plus the encrypted media, encrypted
-  again as a whole. Restoring needs the same `db_key` (and the passphrase, if one was used).
-- **Status**: `whatsapp-mcp status`, `whatsapp-mcp groups status`, `whatsapp-mcp allowlist list`.
+  A backup holds consistent SQLCipher snapshots of `server.db` and of every account's databases plus
+  all encrypted media, encrypted again as a whole. Restoring needs the same `db_key` (and the
+  passphrase, if one was used). Backups made by single-account versions still restore (they are
+  migrated into account *main* on the next start).
+- **Status**: `whatsapp-mcp status [--account work]`, `whatsapp-mcp groups status --account work`,
+  `whatsapp-mcp allowlist list --account work` (`--account` is only needed with several accounts).
 - **One instance only**: the data directory is locked. Two clients on one WhatsApp session would keep
   kicking each other off.
 
@@ -198,6 +240,8 @@ cargo clippy
 RUST_LOG=debug,whatsapp_rust=info cargo run -- serve
 ```
 
-Code map: `wa/` (WhatsApp manager, event → storage), `db.rs` (SQLCipher + FTS5), `mcp.rs` (tools),
+Code map: `accounts.rs` (account registry, grants, storage layout and migration, runtimes),
+`app.rs` (server state; `accounts_for_client` is the single authorization point for account data),
+`wa/` (WhatsApp manager, event → storage), `db.rs` (SQLCipher + FTS5), `mcp.rs` (tools),
 `oauth.rs`, `admin.rs`, `policy.rs` (send policy, approvals, rate limits, audit, SSRF-safe fetch),
 `untrusted.rs`, `crypto.rs`, `media.rs`, `backup.rs`, `control.rs` (loopback API for the CLI).

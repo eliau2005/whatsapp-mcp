@@ -25,6 +25,8 @@ use crate::web::{ClientIp, esc, page};
 pub const SCOPE: &str = "whatsapp";
 const CODE_TTL: i64 = 120;
 const AUTHZ_FORM_TTL: i64 = 900;
+/// How long the account-selection step stays valid after password + TOTP.
+const ACCOUNT_STEP_TTL: i64 = 300;
 
 /// Identity attached to authenticated `/mcp` requests.
 #[derive(Debug, Clone)]
@@ -399,8 +401,9 @@ fn consent_page(app: &App, req: &PendingAuthz, client: &Client, error: Option<&s
     let name = client.client_name.as_deref().unwrap_or("An MCP client");
     let body = format!(
         r#"<h1>Connect to your WhatsApp?</h1>
-<p><b>{name}</b> (client <code>{cid}</code>) wants access to this WhatsApp account: read chats, search messages,
-send messages and files, and mark chats as read. After approval you will be sent to <b>{host}</b>.</p>
+<p><b>{name}</b> (client <code>{cid}</code>) wants access to your WhatsApp: read chats, search messages,
+send messages and files, and mark chats as read. Next you choose which WhatsApp accounts it may use.
+After approval you will be sent to <b>{host}</b>.</p>
 {error}
 <form method="post" action="/authorize" autocomplete="off">
 <input type="hidden" name="req" value="{blob}"><input type="hidden" name="sig" value="{sig}">
@@ -471,6 +474,150 @@ pub async fn authorize_post(
     if let Err(e) = verify_admin(&app, &ip.0, &f.password, &f.totp).await {
         return consent_page(&app, &req, &client, Some(&e.message()));
     }
+    // Step 2: which accounts may this connection use?
+    let step = AccountStep {
+        req,
+        nonce: crypto::random_token(24),
+        exp: now() + ACCOUNT_STEP_TTL,
+    };
+    let (nonce, exp) = (step.nonce.clone(), step.exp);
+    let stored = app
+        .server_db
+        .call(move |c| {
+            c.execute("DELETE FROM oauth_consents WHERE expires_at < ?1", params![now()])?;
+            c.execute("INSERT INTO oauth_consents (nonce, expires_at) VALUES (?1, ?2)", params![nonce, exp])?;
+            Ok(())
+        })
+        .await;
+    if stored.is_err() {
+        return error_page("internal error");
+    }
+    accounts_page(&app, &step, &client, None).await
+}
+
+/// The account-selection step, carried in a signed, expiring, single-use form.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AccountStep {
+    req: PendingAuthz,
+    nonce: String,
+    exp: i64,
+}
+
+fn sign_step(app: &App, step: &AccountStep) -> (String, String) {
+    let blob = crypto::b64url(serde_json::to_string(step).expect("json").as_bytes());
+    let sig = crypto::sign(&app.keys.form_signing, &format!("authz-accounts:{blob}"));
+    (blob, sig)
+}
+
+async fn accounts_page(app: &App, step: &AccountStep, client: &Client, error: Option<&str>) -> Response {
+    let (blob, sig) = sign_step(app, step);
+    let rows = app.account_rows().await;
+    let accounts = app.all_accounts();
+    let name = client.client_name.as_deref().unwrap_or("An MCP client");
+    let mut list = String::new();
+    for a in &accounts {
+        let status = a.wa.status();
+        let phone = status
+            .phone
+            .clone()
+            .or_else(|| rows.iter().find(|r| r.id == a.id).and_then(|r| r.phone.clone()))
+            .map(|p| format!("+{p}"))
+            .unwrap_or_else(|| "not linked".into());
+        let state = status.state.as_str();
+        list.push_str(&format!(
+            r#"<label style="font-weight:400"><input type=checkbox name="acct_{id}" value=1 style="display:inline;width:auto"{checked}> <b>{label}</b> · {phone} · <span class=pill>{state}</span></label>"#,
+            id = esc(&a.id),
+            checked = if accounts.len() == 1 { " checked" } else { "" },
+            label = esc(&a.label),
+            phone = esc(&phone),
+            state = esc(state),
+        ));
+    }
+    if accounts.is_empty() {
+        list.push_str("<p class=err>No WhatsApp account is configured. Add one in the admin dashboard first.</p>");
+    }
+    let body = format!(
+        r#"<h1>Choose WhatsApp accounts</h1>
+<p><b>{name}</b> (client <code>{cid}</code>) will be able to use only the accounts you select. You can change this
+later under "Connected apps" in the admin dashboard.</p>
+{error}
+<form method="post" action="/authorize/accounts" autocomplete="off">
+<input type="hidden" name="step" value="{blob}"><input type="hidden" name="sig" value="{sig}">
+{list}
+<div class=row><button name="action" value="approve">Allow access</button>
+<button name="action" value="deny" class=secondary>Deny</button></div>
+</form>
+<p class=muted>At least one account is required. This page expires in a few minutes.</p>"#,
+        name = esc(name),
+        cid = esc(&client.client_id),
+        error = error.map(|e| format!("<p class=err>{}</p>", esc(e))).unwrap_or_default(),
+    );
+    page("Choose accounts", &body, None).into_response()
+}
+
+/// Step 2 of the consent screen: store the selected account grants and only
+/// then issue the authorization code.
+pub async fn authorize_accounts_post(
+    State(app): State<SharedApp>,
+    Extension(ip): Extension<ClientIp>,
+    Form(f): Form<std::collections::HashMap<String, String>>,
+) -> Response {
+    let (Some(blob), Some(sig)) = (f.get("step"), f.get("sig")) else {
+        return error_page("invalid authorization request");
+    };
+    if !crypto::verify(&app.keys.form_signing, &format!("authz-accounts:{blob}"), sig) {
+        return error_page("invalid or tampered authorization request");
+    }
+    let Some(step) = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(blob.as_bytes())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<AccountStep>(&b).ok())
+    else {
+        return error_page("invalid authorization request");
+    };
+    if step.exp < now() || step.req.exp < now() {
+        return error_page("this authorization page expired; start the connection again");
+    }
+    let req = step.req.clone();
+    let Some(client) = load_client(&app, &req.client_id).await else {
+        return error_page("unknown client");
+    };
+    if !client.redirect_uris.contains(&req.redirect_uri) || !redirect_uri_allowed(&req.redirect_uri) {
+        return error_page("redirect_uri is not registered for this client");
+    }
+    let iss = app.cfg.server.public_url.clone();
+    let deny = f.get("action").map(String::as_str) == Some("deny");
+    let selected: Vec<String> = app
+        .all_accounts()
+        .iter()
+        .filter(|a| f.contains_key(&format!("acct_{}", a.id)))
+        .map(|a| a.id.clone())
+        .collect();
+    if !deny && selected.is_empty() {
+        return accounts_page(&app, &step, &client, Some("Select at least one account.")).await;
+    }
+    // Single use: the step's nonce is consumed by the first decision.
+    let nonce = step.nonce.clone();
+    let fresh = app
+        .server_db
+        .call(move |c| {
+            Ok(c.execute(
+                "DELETE FROM oauth_consents WHERE nonce = ?1 AND expires_at >= ?2",
+                params![nonce, now()],
+            )? == 1)
+        })
+        .await
+        .unwrap_or(false);
+    if !fresh {
+        return error_page("this authorization page was already used or expired; start the connection again");
+    }
+    if deny {
+        let mut pairs = vec![("error", "access_denied"), ("iss", iss.as_str())];
+        if let Some(s) = &req.state {
+            pairs.push(("state", s));
+        }
+        return redirect_with(&req.redirect_uri, &pairs);
+    }
     let code = format!("wam_ac_{}", crypto::random_token(32));
     let code_hash = token_hash(&code);
     let r = req.clone();
@@ -478,12 +625,24 @@ pub async fn authorize_post(
     let stored = app
         .server_db
         .call(move |c| {
-            c.execute(
+            let tx = c.transaction()?;
+            crate::accounts::set_client_accounts(&tx, &r.client_id, &selected)?;
+            tx.execute(
                 "INSERT INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, scope, resource, expires_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![code_hash, r.client_id, r.redirect_uri, r.code_challenge, r.scope, r.resource, now() + CODE_TTL],
             )?;
-            db::audit(c, "admin", "oauth_authorize", Some(&r.client_id), None, "approved", &json!({ "ip": ip_s }))
+            db::audit(
+                &tx,
+                "admin",
+                "oauth_authorize",
+                Some(&r.client_id),
+                None,
+                "approved",
+                &json!({ "ip": ip_s, "accounts": selected }),
+            )?;
+            tx.commit()?;
+            Ok(())
         })
         .await;
     if stored.is_err() {

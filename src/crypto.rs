@@ -26,14 +26,43 @@ const CHUNK_LEN: usize = 1024 * 1024;
 const TAG_LEN: usize = 16;
 
 /// Purpose-bound keys derived from the master secret.
+///
+/// `messages_db`, `session_db` and `media` are the keys of the original
+/// single-account layout; accounts created later get their own keys from
+/// [`Keys::account`], derived from `account_root` and the account id.
 #[derive(Clone)]
 pub struct Keys {
+    pub server_db: Key32,
     pub messages_db: Key32,
     pub session_db: Key32,
     pub media: Key32,
     pub url_signing: Key32,
     pub form_signing: Key32,
     pub backup: Key32,
+    account_root: Key32,
+}
+
+/// Keys of one WhatsApp account's isolated storage.
+#[derive(Clone)]
+pub struct AccountKeys {
+    pub messages_db: Key32,
+    pub session_db: Key32,
+    pub media: Key32,
+}
+
+/// How an account's storage keys are derived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyScheme {
+    /// The pre-multi-account keys (the account migrated from the old layout).
+    Legacy = 0,
+    /// Keys bound to the account id.
+    PerAccount = 1,
+}
+
+impl KeyScheme {
+    pub fn from_i64(v: i64) -> Self {
+        if v == 0 { Self::Legacy } else { Self::PerAccount }
+    }
 }
 
 #[derive(Clone)]
@@ -61,12 +90,38 @@ impl Keys {
             Key32(out)
         };
         Self {
+            server_db: expand("sqlcipher/server"),
             messages_db: expand("sqlcipher/messages"),
             session_db: expand("sqlcipher/session"),
             media: expand("files/media"),
             url_signing: expand("hmac/signed-url"),
             form_signing: expand("hmac/forms"),
             backup: expand("files/backup"),
+            account_root: expand("accounts"),
+        }
+    }
+
+    /// Storage keys of account `id`. Accounts on [`KeyScheme::PerAccount`]
+    /// get keys bound to their id, so no account's keys open another's data.
+    pub fn account(&self, id: &str, scheme: KeyScheme) -> AccountKeys {
+        if scheme == KeyScheme::Legacy {
+            return AccountKeys {
+                messages_db: self.messages_db.clone(),
+                session_db: self.session_db.clone(),
+                media: self.media.clone(),
+            };
+        }
+        let hk = hkdf::Hkdf::<Sha256>::from_prk(&self.account_root.0).expect("32-byte PRK");
+        let expand = |purpose: &str| {
+            let mut out = [0u8; 32];
+            hk.expand(format!("{purpose}/{id}").as_bytes(), &mut out)
+                .expect("32 bytes is a valid HKDF-SHA256 output length");
+            Key32(out)
+        };
+        AccountKeys {
+            messages_db: expand("sqlcipher/messages"),
+            session_db: expand("sqlcipher/session"),
+            media: expand("files/media"),
         }
     }
 }
@@ -284,6 +339,22 @@ mod tests {
         assert_ne!(a.media.0, a.messages_db.0);
         assert_ne!(a.messages_db.0, a.session_db.0);
         assert_ne!(Keys::derive("y".repeat(40).as_str()).media.0, a.media.0);
+    }
+
+    #[test]
+    fn account_keys_are_isolated() {
+        let k = Keys::derive("x".repeat(40).as_str());
+        let a = k.account("acc1", KeyScheme::PerAccount);
+        let b = k.account("acc2", KeyScheme::PerAccount);
+        let a2 = Keys::derive("x".repeat(40).as_str()).account("acc1", KeyScheme::PerAccount);
+        assert_eq!(a.messages_db.0, a2.messages_db.0);
+        assert_ne!(a.messages_db.0, b.messages_db.0);
+        assert_ne!(a.media.0, b.media.0);
+        assert_ne!(a.messages_db.0, a.session_db.0);
+        assert_ne!(a.messages_db.0, k.messages_db.0);
+        assert_ne!(k.server_db.0, k.messages_db.0);
+        let legacy = k.account("whatever", KeyScheme::Legacy);
+        assert_eq!(legacy.messages_db.0, k.messages_db.0);
     }
 
     #[test]

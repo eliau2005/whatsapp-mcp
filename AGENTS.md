@@ -8,6 +8,7 @@ before any commit. Tests run offline: WhatsApp is never contacted in tests.
 | File | Responsibility |
 |---|---|
 | `src/app.rs` | `App` (server-level state) and `Account` (one linked WhatsApp number: its own `db`, `wa`, `media`, `policy`). |
+| `src/accounts.rs` | Account registry and per-connection grants (`server.db`), storage layout, single-account migration, account runtimes (`bootstrap`). |
 | `src/mcp.rs` | All MCP tools (rmcp `#[tool_router]`). |
 | `src/db.rs` | SQLCipher schema (`MIGRATIONS`) and all SQL. FTS5 index `messages_fts` over messages. |
 | `src/wa/mod.rs` | WhatsApp client supervision, event handling (`process_event`), storage of incoming/history messages, sending, media download. |
@@ -22,9 +23,12 @@ before any commit. Tests run offline: WhatsApp is never contacted in tests.
 ## Rules
 
 1. **Accounts.** Every MCP tool's params struct has `account: Option<String>`, and every tool gets
-   its account with `self.account(&parts, p.account.as_deref())` (or `self.accounts(..)` for tools
-   that can aggregate over several). Never reach account data any other way. Account data lives in
-   `acct.db`; server-level data (OAuth, admin sessions) in `app.server_db`.
+   its account with `self.account(&parts, p.account.as_deref())` (or `self.accounts(..)` /
+   `self.per_account(..)` for tools that aggregate over several, one labelled section per account).
+   Never reach account data any other way: `App::accounts_for_client` (grants in `server.db`) is
+   the single authorization point. Account data lives in `acct.db` (`accounts/<id>/messages.db`);
+   server-level data (accounts, grants, OAuth, admin sessions, server audit) in `app.server_db`
+   (`server.db`, schema `SERVER_MIGRATIONS`). Admin pages act on `selected_account(&app, &headers)`.
 2. **Sending.** Anything that sends to WhatsApp (messages, files, reactions, scheduled or confirmed
    sends) goes through `Policy::submit` (add a `Payload` variant if needed) so access rules,
    approvals, rate limits and the audit log apply uniformly.
