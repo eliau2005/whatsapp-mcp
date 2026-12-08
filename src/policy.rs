@@ -214,7 +214,7 @@ impl Policy {
                 &format!(
                     "A message to {} needs your approval: {}/admin/approvals",
                     ident::display_phone(target).unwrap_or_else(|| target.to_string()),
-                    self.cfg.server.public_url
+                    self.cfg.admin_base_url()
                 ),
                 json!({ "approval_id": id, "target": target }),
             );

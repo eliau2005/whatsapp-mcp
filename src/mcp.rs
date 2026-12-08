@@ -268,7 +268,7 @@ impl WhatsAppMcp {
                  expires {}). Tell the user to approve it at {}/admin/approvals. It will be sent automatically \
                  once approved. Do not retry.",
                 fmt_ts(expires_at),
-                self.app.cfg.server.public_url
+                self.app.cfg.admin_base_url()
             ),
         }
     }

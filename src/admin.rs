@@ -134,7 +134,7 @@ async fn login(State(app): State<SharedApp>, Extension(ip): Extension<ClientIp>,
             db::audit(c, "admin", "admin_login", None, None, "ok", &json!({ "ip": ip_s }))
         })
         .await;
-    let secure = if app.cfg.server.public_url.starts_with("https://") { "; Secure" } else { "" };
+    let secure = if app.cfg.admin_base_url().starts_with("https://") { "; Secure" } else { "" };
     let mut resp = Redirect::to("/admin").into_response();
     if let Ok(v) = HeaderValue::from_str(&format!(
         "{COOKIE}={token}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age={ttl}{secure}"

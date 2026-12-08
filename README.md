@@ -72,6 +72,13 @@ Then:
    `https://<host>/mcp`. Claude registers itself, and you approve on the consent screen with your
    password + TOTP code.
 
+**Keeping the dashboard private.** Claude only needs `/mcp` and the OAuth endpoints to be public.
+To keep `/admin` off the internet, set `server.admin_listen` (e.g. `127.0.0.1:8092`) and
+`server.admin_url`, then expose that port only to your private network. With Tailscale:
+`tailscale serve --bg --https=8446 http://127.0.0.1:8092` (tailnet only) next to
+`tailscale funnel --bg --https=443 http://127.0.0.1:8080` (public). The public listener then
+returns 404 for `/admin`.
+
 The `whatsapp-mcp` image runs as UID 65532 on a read-only root filesystem with all capabilities
 dropped. Only the `/data` volume is writable.
 

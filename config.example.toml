@@ -10,6 +10,10 @@ public_url = "https://wa.example.com"
 listen = "0.0.0.0:8080"
 # Loopback listener used by `whatsapp-mcp pair` / `status` against a running server.
 control_listen = "127.0.0.1:8081"
+# Keep the admin dashboard off the public URL: serve it on a separate listener
+# (e.g. behind a tailnet-only `tailscale serve`); /admin then 404s publicly.
+# admin_listen = "127.0.0.1:8092"
+# admin_url = "https://myhost.tailnet.ts.net:8446"   # used in links to the dashboard
 # Trust CF-Connecting-IP / X-Real-IP / X-Forwarded-For for client IPs.
 # Enable only if the service is reachable exclusively through your proxy.
 trust_proxy_headers = false

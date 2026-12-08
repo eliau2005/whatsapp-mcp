@@ -302,6 +302,20 @@ async fn serve(config: Config) -> Result<()> {
             .await;
     });
 
+    if let Some(admin_addr) = config.server.admin_listen {
+        let admin_listener = tokio::net::TcpListener::bind(admin_addr)
+            .await
+            .with_context(|| format!("binding admin listener {admin_addr}"))?;
+        let admin_router = web::admin_router(app.clone());
+        let at = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(admin_listener, admin_router.into_make_service_with_connect_info::<SocketAddr>())
+                .with_graceful_shutdown(async move { at.cancelled().await })
+                .await;
+        });
+        tracing::info!(listen = %admin_addr, "admin dashboard on a separate listener (not exposed on the public one)");
+    }
+
     let listener = tokio::net::TcpListener::bind(config.server.listen)
         .await
         .with_context(|| format!("binding {}", config.server.listen))?;
@@ -311,7 +325,7 @@ async fn serve(config: Config) -> Result<()> {
         "whatsapp-mcp {} ready; MCP endpoint {}/mcp, dashboard {}/admin",
         env!("CARGO_PKG_VERSION"),
         config.server.public_url,
-        config.server.public_url
+        config.admin_base_url()
     );
     let router = web::router(app.clone(), shutdown.clone());
     let sd = shutdown.clone();

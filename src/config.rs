@@ -36,6 +36,13 @@ pub struct ServerConfig {
     pub public_url: String,
     /// Loopback-only control listener used by the `pair` CLI while the server runs.
     pub control_listen: SocketAddr,
+    /// Serve the admin dashboard on this separate listener instead of the public one
+    /// (e.g. `127.0.0.1:8092` behind a tailnet-only `tailscale serve`). When set, the
+    /// public listener answers 404 for `/admin`.
+    pub admin_listen: Option<SocketAddr>,
+    /// Base URL where the dashboard is reachable (used in links such as approval
+    /// notices). Defaults to `public_url`.
+    pub admin_url: Option<String>,
     /// Honour `X-Forwarded-For` / `X-Real-IP` for client IPs (rate limiting, audit).
     /// Enable only when the service is reachable exclusively through your proxy.
     pub trust_proxy_headers: bool,
@@ -149,6 +156,8 @@ impl Default for ServerConfig {
             listen: "0.0.0.0:8080".parse().expect("static addr"),
             public_url: String::new(),
             control_listen: "127.0.0.1:8081".parse().expect("static addr"),
+            admin_listen: None,
+            admin_url: None,
             trust_proxy_headers: false,
         }
     }
@@ -291,6 +300,11 @@ impl Config {
         while self.server.public_url.ends_with('/') {
             self.server.public_url.pop();
         }
+        if let Some(u) = &mut self.server.admin_url {
+            while u.ends_with('/') {
+                u.pop();
+            }
+        }
     }
 
     /// Checks needed by `serve` (other commands only need storage settings).
@@ -307,6 +321,17 @@ impl Config {
         }
         if !self.server.control_listen.ip().is_loopback() {
             bail!("server.control_listen must be a loopback address");
+        }
+        if let Some(admin) = self.server.admin_listen
+            && (admin == self.server.listen || admin == self.server.control_listen)
+        {
+            bail!("server.admin_listen must differ from server.listen and server.control_listen");
+        }
+        if let Some(u) = &self.server.admin_url {
+            let parsed = url::Url::parse(u).context("server.admin_url is not a valid URL")?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.path() != "/" {
+                bail!("server.admin_url must be a bare http(s) origin without path");
+            }
         }
         if self.whatsapp.reconnect_initial_secs <= 0.0
             || self.whatsapp.reconnect_max_secs < self.whatsapp.reconnect_initial_secs
@@ -327,6 +352,11 @@ impl Config {
             bail!("media.download_concurrency must be greater than zero");
         }
         Ok(())
+    }
+
+    /// Where people should open the dashboard.
+    pub fn admin_base_url(&self) -> &str {
+        self.server.admin_url.as_deref().unwrap_or(&self.server.public_url)
     }
 
     pub fn public_host(&self) -> Option<String> {
@@ -428,6 +458,15 @@ mod tests {
         c.server.public_url = "https://wa.example.com".into();
         c.validate_for_serve().unwrap();
         assert_eq!(c.public_host().as_deref(), Some("wa.example.com"));
+        assert_eq!(c.admin_base_url(), "https://wa.example.com");
+        c.server.admin_url = Some("https://admin.ts.net:8446".into());
+        assert_eq!(c.admin_base_url(), "https://admin.ts.net:8446");
+        c.validate_for_serve().unwrap();
+        c.server.admin_url = Some("https://admin.ts.net/admin".into());
+        assert!(c.validate_for_serve().is_err());
+        c.server.admin_url = None;
+        c.server.admin_listen = Some(c.server.listen);
+        assert!(c.validate_for_serve().is_err());
     }
 
     #[test]

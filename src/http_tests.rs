@@ -28,11 +28,16 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
+    harness_with(|_| {}).await
+}
+
+async fn harness_with(tweak: impl FnOnce(&mut Config)) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::default();
     cfg.server.public_url = BASE.into();
     cfg.storage.data_dir = dir.path().to_path_buf();
     cfg.limits.http_per_minute_per_ip = 10_000;
+    tweak(&mut cfg);
     let cfg = Arc::new(cfg);
     let keys = Keys::derive("http test master secret, at least 32 characters");
     let db = Db::open(&dir.path().join("messages.db"), &keys.messages_db).unwrap();
@@ -405,4 +410,36 @@ async fn admin_requires_login_and_csrf() {
     let (status, _, _) = send(&h.router, req).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert!(!crate::policy::groups_enabled(&h.app.db, &h.app.cfg).await);
+}
+
+#[tokio::test]
+async fn admin_can_be_moved_off_the_public_listener() {
+    let h = harness_with(|c| {
+        c.server.admin_listen = Some("127.0.0.1:0".parse().unwrap());
+        c.server.admin_url = Some("https://box.tailnet.ts.net:8446".into());
+    })
+    .await;
+    // Public listener: no dashboard, but OAuth and MCP still there.
+    for path in ["/admin", "/admin/approvals", "/admin/status.json"] {
+        let (status, _, _) = send(&h.router, Request::get(path).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let (status, _, _) = send(&h.router, form("/admin/login", &[("password", PASSWORD), ("totp", "123456")])).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, _, root) = send(&h.router, Request::get("/").body(Body::empty()).unwrap()).await;
+    assert!(!root.contains("/admin"));
+    let (status, _, _) = send(&h.router, Request::get("/.well-known/oauth-authorization-server").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Admin listener: dashboard works; its links use admin_url.
+    let admin = crate::web::admin_router(h.app.clone());
+    let (status, _, page) = send(&admin, Request::get("/admin").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Authenticator code"));
+    let (status, headers, _) = send(&admin, Request::get("/").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/admin");
+    let (status, _, _) = send(&admin, Request::post("/mcp").body(Body::from("{}")).unwrap()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "MCP is not served on the admin listener");
+    assert_eq!(h.app.cfg.admin_base_url(), "https://box.tailnet.ts.net:8446");
 }

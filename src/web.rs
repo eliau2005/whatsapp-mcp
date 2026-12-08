@@ -222,13 +222,35 @@ async fn media(State(app): State<SharedApp>, Path(rowid): Path<i64>, Query(q): Q
     resp
 }
 
-async fn root() -> Response {
+async fn root(State(app): State<SharedApp>) -> Response {
+    let admin_link = if app.cfg.server.admin_listen.is_none() {
+        "<p><a href=\"/admin\">Admin dashboard</a></p>"
+    } else {
+        ""
+    };
     page(
         "WhatsApp MCP",
-        "<div class=card><h1>WhatsApp MCP</h1><p>This server exposes a Model Context Protocol endpoint at <code>/mcp</code>. \
-         Add this server's URL + <code>/mcp</code> as a custom connector in Claude.</p><p><a href=\"/admin\">Admin dashboard</a></p></div>",
+        &format!(
+            "<div class=card><h1>WhatsApp MCP</h1><p>This server exposes a Model Context Protocol endpoint at <code>/mcp</code>. \
+             Add this server's URL + <code>/mcp</code> as a custom connector in Claude.</p>{admin_link}</div>"
+        ),
         None,
     )
+}
+
+fn with_common_layers(router: Router, app: SharedApp) -> Router {
+    router
+        .layer(middleware::from_fn_with_state(app, ip_and_rate_limit))
+        .layer(middleware::from_fn(security_headers))
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+}
+
+/// The dashboard on its own listener (used when `server.admin_listen` is set).
+pub fn admin_router(app: SharedApp) -> Router {
+    let router = crate::admin::routes()
+        .route("/", get(|| async { axum::response::Redirect::to("/admin") }))
+        .with_state(app.clone());
+    with_common_layers(router, app)
 }
 
 pub fn router(app: SharedApp, shutdown: CancellationToken) -> Router {
@@ -253,10 +275,11 @@ pub fn router(app: SharedApp, shutdown: CancellationToken) -> Router {
     );
     let mcp_routes = Router::new()
         .route_service("/mcp", mcp_service)
-        .layer(DefaultBodyLimit::max(max_body))
-        .layer(middleware::from_fn_with_state(app.clone(), oauth::require_bearer));
+        // route_layer: only /mcp itself requires a bearer token; unknown paths stay 404.
+        .route_layer(DefaultBodyLimit::max(max_body))
+        .route_layer(middleware::from_fn_with_state(app.clone(), oauth::require_bearer));
 
-    Router::new()
+    let mut public = Router::new()
         .route("/", get(root))
         .route("/health", get(health))
         .route("/media/{rowid}", get(media))
@@ -267,13 +290,12 @@ pub fn router(app: SharedApp, shutdown: CancellationToken) -> Router {
         .route("/register", post(oauth::register))
         .route("/authorize", get(oauth::authorize_get).post(oauth::authorize_post))
         .route("/token", post(oauth::token))
-        .route("/revoke", post(oauth::revoke))
-        .merge(crate::admin::routes())
-        .with_state(app.clone())
-        .merge(mcp_routes)
-        .layer(middleware::from_fn_with_state(app, ip_and_rate_limit))
-        .layer(middleware::from_fn(security_headers))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .route("/revoke", post(oauth::revoke));
+    if app.cfg.server.admin_listen.is_none() {
+        public = public.merge(crate::admin::routes());
+    }
+    let router = public.with_state(app.clone()).merge(mcp_routes);
+    with_common_layers(router, app)
 }
 
 #[cfg(test)]
