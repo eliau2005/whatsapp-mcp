@@ -53,6 +53,7 @@ pub fn routes() -> Router<SharedApp> {
         .route("/admin/groups", get(groups_page).post(set_group_level))
         .route("/admin/exclusions", get(exclusions_page).post(exclusion_add))
         .route("/admin/exclusions/remove", post(exclusion_remove))
+        .route("/admin/media/recover", post(media_recover))
         .route("/admin/approvals", get(approvals))
         .route("/admin/approvals/{id}/{decision}", post(decide))
         .route("/admin/allowlist", get(allowlist).post(allowlist_add))
@@ -276,6 +277,13 @@ async fn status_json(State(app): State<SharedApp>, headers: HeaderMap) -> Respon
         v["qr_svg"] = json!(qr_svg(qr));
     }
     v["qr"] = serde_json::Value::Null; // the raw ref is not needed by the page
+    let mut recovery = serde_json::Map::new();
+    for a in app.all_accounts() {
+        if let Ok(r) = a.wa.media_recovery_status().await {
+            recovery.insert(a.id.clone(), json!(r.summary()));
+        }
+    }
+    v["media_recovery"] = serde_json::Value::Object(recovery);
     let mut resp = Json(v).into_response();
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
@@ -288,6 +296,7 @@ const qr=document.getElementById('qr');qr.innerHTML=s.qr_svg||'';
 const pc=document.getElementById('paircode');pc.textContent=s.pair_code?s.pair_code.replace(/(.{4})/,'$1-'):'';
 const err=document.getElementById('lasterr');err.textContent=s.last_error||'';
 const was=document.body.dataset.state;document.body.dataset.state=s.state;
+if(s.media_recovery){for(const [id,t] of Object.entries(s.media_recovery)){const e=document.getElementById('mr-'+id);if(e)e.textContent=t;}}
 if(was&&was!==s.state&&(s.state==='connected'||was==='connected'))location.reload();}catch(e){}}
 poll();setInterval(poll,2000);
 "#;
@@ -371,6 +380,9 @@ async fn dashboard(State(app): State<SharedApp>, headers: HeaderMap) -> Response
         failed = stats.media_failed,
         url = esc(&app.cfg.server.public_url),
     );
+    for a in app.all_accounts() {
+        body.push_str(&media_card(&app, &a, &csrf).await);
+    }
     let nonce = crypto::random_token(16);
     page("Status", &body, Some((&nonce, STATUS_JS)))
 }
@@ -647,6 +659,82 @@ async fn exclusion_remove(State(app): State<SharedApp>, headers: HeaderMap, Form
         Ok(_) => Redirect::to("/admin/exclusions").into_response(),
         Err(e) => message_page(&f.csrf, "Exclusions", &e.to_string(), false),
     }
+}
+
+/// Per-account media status and the "recover failed media" form.
+async fn media_card(app: &App, acct: &crate::app::Account, csrf: &str) -> String {
+    let counts = acct.db.call(|c| db::media_status_counts(c)).await.unwrap_or_default();
+    let summary = match acct.wa.media_recovery_status().await {
+        Ok(s) => s.summary(),
+        Err(e) => format!("recovery status unavailable: {e}"),
+    };
+    let counts = if counts.is_empty() {
+        "no media yet".to_string()
+    } else {
+        counts.iter().map(|(s, n)| format!("{n} {}", esc(s))).collect::<Vec<_>>().join(" · ")
+    };
+    let m = &app.cfg.media;
+    format!(
+        r#"<div class=card><h2>Media · {label}</h2><p>{counts}</p><p id="mr-{id}">{summary}</p>
+<form method=post action="/admin/media/recover"><input type=hidden name=csrf value="{csrf}"><input type=hidden name=account value="{id}">
+<label>Recover failed media of messages since (empty = all)<input type=date name=since></label>
+<label class=muted><input type=checkbox name=include_unavailable value=1 style="display:inline;width:auto"> also retry media the phone already reported as gone</label>
+<button>Recover failed media</button></form>
+<p class=muted>Expired or deleted WhatsApp media is recovered by asking your phone to re-upload it, newest first, at most one request every {interval}s and {cap} per day, while connected. Keep the phone online. <code>whatsapp-mcp diag media</code> shows a per-month breakdown.</p></div>"#,
+        label = esc(&acct.display()),
+        id = esc(&acct.id),
+        summary = esc(&summary),
+        interval = m.recovery_interval_secs,
+        cap = m.recovery_daily_cap,
+    )
+}
+
+#[derive(Deserialize)]
+struct MediaRecoverForm {
+    csrf: String,
+    account: String,
+    since: Option<String>,
+    include_unavailable: Option<String>,
+}
+
+async fn media_recover(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<MediaRecoverForm>) -> Response {
+    if let Err(r) = authorized(&app, &headers, &f.csrf).await {
+        return r;
+    }
+    let Some(acct) = app.account_by_id(&f.account) else {
+        return message_page(&f.csrf, "Media recovery", "Unknown account.", false);
+    };
+    let since = match f.since.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(crate::mcp::parse_time) {
+        None => None,
+        Some(Ok(t)) => Some(t),
+        Some(Err(e)) => return message_page(&f.csrf, "Media recovery", &e, false),
+    };
+    let sel = db::RecoverySelection {
+        from_ts: since,
+        include_unavailable: f.include_unavailable.is_some(),
+        // The owner acts here: the group switch only limits Claude.
+        include_groups: true,
+        ..Default::default()
+    };
+    let report = match acct.wa.queue_media_recovery(sel).await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let detail = json!({ "matched": report.matched, "queued": report.queued, "from": since });
+    let _ = acct
+        .db
+        .call(move |c| db::audit(c, "admin", "retry_media", None, None, "ok", &detail))
+        .await;
+    let summary = acct.wa.media_recovery_status().await.map(|s| s.summary()).unwrap_or_default();
+    message_page(
+        &f.csrf,
+        "Media recovery",
+        &format!(
+            "Queued {} file(s) for recovery ({} matched, {} were already queued). {summary}",
+            report.queued, report.matched, report.already_queued
+        ),
+        true,
+    )
 }
 
 fn message_page(csrf: &str, title: &str, msg: &str, ok: bool) -> Response {

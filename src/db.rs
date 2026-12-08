@@ -260,6 +260,28 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX scheduled_messages_due ON scheduled_messages(status, due_at);
     "#,
+    r#"
+    -- media recovery
+    -- Per-message media state beyond `media_status` (pending / downloaded /
+    -- failed / reupload_requested / unavailable / skipped / too_large):
+    -- attempts, phone re-upload requests and the recovery queue.
+    ALTER TABLE messages ADD COLUMN media_attempts INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE messages ADD COLUMN media_last_attempt_at INTEGER;
+    ALTER TABLE messages ADD COLUMN media_reupload_requests INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE messages ADD COLUMN media_reupload_requested_at INTEGER;
+    ALTER TABLE messages ADD COLUMN media_updated_at INTEGER;
+    -- 1 while the message waits in the recovery queue.
+    ALTER TABLE messages ADD COLUMN media_recover_pending INTEGER NOT NULL DEFAULT 0;
+    -- When it was (last) queued; kept afterwards for progress reporting.
+    ALTER TABLE messages ADD COLUMN media_recover_queued_at INTEGER;
+    -- Earliest time the queue may try it again (after a retryable failure).
+    ALTER TABLE messages ADD COLUMN media_recover_after INTEGER;
+    -- Queue attempts since it was (last) queued.
+    ALTER TABLE messages ADD COLUMN media_recover_attempts INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX messages_media_recover ON messages(ts) WHERE media_recover_pending = 1;
+    CREATE INDEX messages_media_ts ON messages(ts) WHERE media_status IS NOT NULL;
+    CREATE INDEX messages_media_status ON messages(media_status, ts) WHERE media_status IS NOT NULL;
+    "#,
 ];
 
 /// Schema of the server registry database (`server.db`): accounts, OAuth,
@@ -1468,9 +1490,9 @@ pub fn set_media_result(
     conn.execute(
         "UPDATE messages SET media_status = ?2, media_path = COALESCE(?3, media_path),
             media_sha256 = COALESCE(?4, media_sha256), media_size = COALESCE(?5, media_size),
-            media_error = ?6
+            media_error = ?6, media_updated_at = ?7
          WHERE rowid = ?1",
-        params![rowid, status, path, sha256, size, error],
+        params![rowid, status, path, sha256, size, error, now()],
     )?;
     Ok(())
 }
@@ -1515,6 +1537,414 @@ pub fn stats(conn: &Connection) -> Result<Stats> {
             })
         },
     )?)
+}
+
+// ---------------------------------------------------------------------------
+// Media recovery queue and media listing
+// ---------------------------------------------------------------------------
+
+pub fn get_message_by_rowid(conn: &Connection, rowid: i64) -> Result<Option<MessageRow>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {MESSAGE_COLS} FROM messages m WHERE m.rowid = ?1"),
+            params![rowid],
+            message_from_row,
+        )
+        .optional()?)
+}
+
+/// Everything needed to (re)download one message's media.
+#[derive(Debug, Clone)]
+pub struct MediaJob {
+    pub row: MessageRow,
+    pub raw: Option<Vec<u8>>,
+}
+
+pub fn media_job(conn: &Connection, rowid: i64) -> Result<Option<MediaJob>> {
+    let Some(row) = get_message_by_rowid(conn, rowid)? else {
+        return Ok(None);
+    };
+    let raw = conn.query_row("SELECT raw FROM messages WHERE rowid = ?1", params![rowid], |r| r.get(0))?;
+    Ok(Some(MediaJob { row, raw }))
+}
+
+/// Count one more download attempt (`queued`: made by the recovery queue).
+/// Returns (all attempts, queue attempts since the message was queued).
+pub fn begin_media_attempt(conn: &Connection, rowid: i64, queued: bool) -> Result<(i64, i64)> {
+    Ok(conn.query_row(
+        "UPDATE messages SET media_attempts = media_attempts + 1, media_last_attempt_at = ?2,
+            media_recover_attempts = media_recover_attempts + ?3
+         WHERE rowid = ?1 RETURNING media_attempts, media_recover_attempts",
+        params![rowid, now(), queued as i64],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+/// The phone was asked to re-upload this message's media.
+pub fn mark_reupload_requested(conn: &Connection, rowid: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE messages SET media_status = 'reupload_requested',
+            media_reupload_requests = media_reupload_requests + 1,
+            media_reupload_requested_at = ?2, media_updated_at = ?2
+         WHERE rowid = ?1",
+        params![rowid, now()],
+    )?;
+    Ok(())
+}
+
+/// Leave the recovery queue (`retry_after` = None) or stay in it until `retry_after`.
+pub fn set_recovery_retry(conn: &Connection, rowid: i64, retry_after: Option<i64>) -> Result<()> {
+    conn.execute(
+        "UPDATE messages SET media_recover_pending = ?2, media_recover_after = ?3 WHERE rowid = ?1",
+        params![rowid, retry_after.is_some(), retry_after],
+    )?;
+    Ok(())
+}
+
+const RECOVERY_BATCH_KEY: &str = "media_recovery_batch_at";
+
+/// A new progress batch starts when something is queued while the queue is empty.
+fn start_batch_if_idle(conn: &Connection) -> Result<()> {
+    let waiting: i64 = conn.query_row(
+        "SELECT count(*) FROM messages WHERE media_recover_pending = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    if waiting == 0 {
+        kv_set(conn, RECOVERY_BATCH_KEY, &now().to_string())?;
+    }
+    Ok(())
+}
+
+/// Queue one message for recovery (automatic, after a failed download).
+pub fn enqueue_media_recovery(conn: &Connection, rowid: i64) -> Result<bool> {
+    start_batch_if_idle(conn)?;
+    Ok(conn.execute(
+        "UPDATE messages SET media_recover_pending = 1, media_recover_queued_at = ?2, media_recover_after = NULL, media_recover_attempts = 0
+         WHERE rowid = ?1 AND media_recover_pending = 0",
+        params![rowid, now()],
+    )? > 0)
+}
+
+/// What `retry_media` / the dashboard asked to recover.
+#[derive(Debug, Default, Clone)]
+pub struct RecoverySelection {
+    /// Explicit message ids: any of their media that is not downloaded is queued.
+    pub message_ids: Vec<String>,
+    pub chat_jid: Option<String>,
+    pub from_ts: Option<i64>,
+    pub to_ts: Option<i64>,
+    /// Filters (no ids) queue `failed` media; this adds `unavailable` too.
+    pub include_unavailable: bool,
+    /// Owner scope (dashboard/CLI): every chat except excluded ones. When
+    /// false (Claude's tools): only chats Claude may read (group access levels).
+    pub include_groups: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct QueueReport {
+    /// Media messages that matched and are eligible.
+    pub matched: i64,
+    /// Newly added to the queue now.
+    pub queued: i64,
+    /// Matched but already waiting in the queue.
+    pub already_queued: i64,
+    /// Explicit ids whose media is already downloaded (nothing to do).
+    pub already_downloaded: i64,
+    /// Explicit ids that are unknown, have no (recoverable) media, or are not accessible.
+    pub not_found: Vec<String>,
+}
+
+pub fn queue_media_recovery(conn: &Connection, sel: &RecoverySelection) -> Result<QueueReport> {
+    start_batch_if_idle(conn)?;
+    let t = now();
+    let mut report = QueueReport::default();
+    if !sel.message_ids.is_empty() {
+        for id in &sel.message_ids {
+            // Only chats the owner shares (group access levels, no exclusions).
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT m.rowid, m.media_status, m.media_recover_pending FROM messages m
+                 WHERE m.id = ?1 AND (?2 IS NULL OR m.chat_jid = ?2) AND m.media_status IS NOT NULL
+                   AND (?3 = 1 OR {}) AND m.chat_jid NOT IN (SELECT jid FROM excluded_chats)",
+                crate::access::readable_chat_sql("m.chat_jid")
+            ))?;
+            let rows = stmt
+                .query_map(params![id, sel.chat_jid, sel.include_groups], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty() {
+                report.not_found.push(id.clone());
+            }
+            for (rowid, status, pending) in rows {
+                match status.as_str() {
+                    "downloaded" => report.already_downloaded += 1,
+                    "too_large" => report.not_found.push(id.clone()),
+                    _ if pending => {
+                        report.matched += 1;
+                        report.already_queued += 1;
+                    }
+                    _ => {
+                        report.matched += 1;
+                        report.queued += conn.execute(
+                            "UPDATE messages SET media_recover_pending = 1, media_recover_queued_at = ?2,
+                                media_recover_after = NULL, media_recover_attempts = 0 WHERE rowid = ?1",
+                            params![rowid, t],
+                        )? as i64;
+                    }
+                }
+            }
+        }
+        return Ok(report);
+    }
+    // Filter-based: failed media (and optionally unavailable) in the range.
+    let filter = format!(
+        "(m.media_status IN ('failed', 'reupload_requested') OR (?1 = 1 AND m.media_status = 'unavailable'))
+         AND (?2 IS NULL OR m.chat_jid = ?2) AND (?3 IS NULL OR m.ts >= ?3) AND (?4 IS NULL OR m.ts <= ?4)
+         AND (?5 = 1 OR {}) AND m.chat_jid NOT IN (SELECT jid FROM excluded_chats) AND m.deleted = 0",
+        crate::access::readable_chat_sql("m.chat_jid")
+    );
+    let (matched, already): (i64, i64) = conn.query_row(
+        &format!("SELECT count(*), COALESCE(sum(m.media_recover_pending), 0) FROM messages m WHERE {filter}"),
+        params![sel.include_unavailable, sel.chat_jid, sel.from_ts, sel.to_ts, sel.include_groups],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let queued = conn.execute(
+        &format!(
+            "UPDATE messages AS m SET media_recover_pending = 1, media_recover_queued_at = ?6,
+                media_recover_after = NULL, media_recover_attempts = 0
+             WHERE m.media_recover_pending = 0 AND {filter}"
+        ),
+        params![sel.include_unavailable, sel.chat_jid, sel.from_ts, sel.to_ts, sel.include_groups, t],
+    )? as i64;
+    report.matched = matched;
+    report.already_queued = already;
+    report.queued = queued;
+    Ok(report)
+}
+
+/// The next message the recovery queue should work on: newest first, skipping
+/// deferred ones and `skip` (rows being downloaded right now).
+pub fn next_media_recovery(conn: &Connection, now_ts: i64, skip: &[i64]) -> Result<Option<i64>> {
+    let skip = skip.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    Ok(conn
+        .query_row(
+            "SELECT rowid FROM messages
+             WHERE media_recover_pending = 1 AND (media_recover_after IS NULL OR media_recover_after <= ?1)
+               AND instr(',' || ?2 || ',', ',' || rowid || ',') = 0
+             ORDER BY ts DESC, rowid DESC LIMIT 1",
+            params![now_ts, skip],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Progress of the recovery queue (results count since the current batch started).
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct RecoveryProgress {
+    pub batch_started_at: Option<i64>,
+    /// Waiting in the queue (whole queue).
+    pub waiting: i64,
+    /// Of those, deferred after a failed attempt.
+    pub deferred: i64,
+    /// Batch results so far.
+    pub recovered: i64,
+    pub unavailable: i64,
+    pub failed: i64,
+    /// Waiting for the phone right now.
+    pub in_progress: i64,
+    /// Re-upload requests sent to the phone in the last 24 hours.
+    pub reupload_requests_24h: i64,
+}
+
+pub fn recovery_progress(conn: &Connection) -> Result<RecoveryProgress> {
+    let t = now();
+    let batch: Option<i64> = kv_get(conn, RECOVERY_BATCH_KEY)?.and_then(|v| v.parse().ok());
+    let mut p = RecoveryProgress { batch_started_at: batch, ..Default::default() };
+    (p.waiting, p.deferred, p.in_progress, p.reupload_requests_24h) = conn.query_row(
+        "SELECT (SELECT count(*) FROM messages WHERE media_recover_pending = 1),
+                (SELECT count(*) FROM messages WHERE media_recover_pending = 1 AND media_recover_after > ?1),
+                (SELECT count(*) FROM messages WHERE media_status = 'reupload_requested'),
+                (SELECT count(*) FROM messages WHERE media_reupload_requested_at > ?1 - 86400)",
+        params![t],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if let Some(batch) = batch {
+        let mut stmt = conn.prepare(
+            "SELECT media_status, count(*) FROM messages
+             WHERE media_recover_queued_at >= ?1 AND media_recover_pending = 0 GROUP BY media_status",
+        )?;
+        let rows = stmt
+            .query_map(params![batch], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (status, n) in rows {
+            match status.as_deref() {
+                Some("downloaded") => p.recovered += n,
+                Some("unavailable") => p.unavailable += n,
+                _ => p.failed += n,
+            }
+        }
+    }
+    Ok(p)
+}
+
+/// Times of re-upload requests after `since` (seeds the rate limiter after a restart).
+pub fn reupload_times_since(conn: &Connection, since: i64) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT media_reupload_requested_at FROM messages WHERE media_reupload_requested_at > ?1
+         ORDER BY media_reupload_requested_at",
+    )?;
+    let rows = stmt
+        .query_map(params![since], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(rows)
+}
+
+/// After a restart nothing is waiting for the phone any more.
+pub fn reset_interrupted_reuploads(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE messages SET media_status = 'failed',
+            media_error = 'interrupted while waiting for the phone to re-upload'
+         WHERE media_status = 'reupload_requested'",
+        [],
+    )?)
+}
+
+/// Number of media messages per status.
+pub fn media_status_counts(conn: &Connection) -> Result<Vec<(String, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT media_status, count(*) FROM messages WHERE media_status IS NOT NULL
+         GROUP BY media_status ORDER BY count(*) DESC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Filters of `list_media`.
+#[derive(Debug, Default, Clone)]
+pub struct MediaFilter {
+    pub chat_jid: Option<String>,
+    /// Message kinds (image, video, audio, voice, document, sticker); empty = all.
+    pub kinds: Vec<String>,
+    /// Media statuses; `not_downloaded` = anything but `downloaded`; empty = all.
+    pub statuses: Vec<String>,
+    /// Sender name (stored push name or contact name) or phone digits; `me` = own messages.
+    pub sender: Option<String>,
+    pub from_ts: Option<i64>,
+    pub to_ts: Option<i64>,
+    /// Owner scope: every chat except excluded ones. When false (Claude's
+    /// tools): only chats Claude may read (group access levels).
+    pub include_groups: bool,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaItem {
+    pub rowid: i64,
+    pub chat_jid: String,
+    pub id: String,
+    pub sender_jid: Option<String>,
+    pub from_me: bool,
+    pub ts: i64,
+    pub kind: String,
+    pub text: Option<String>,
+    pub mime: Option<String>,
+    pub file_name: Option<String>,
+    pub size: Option<i64>,
+    pub status: String,
+    pub error: Option<String>,
+    pub attempts: i64,
+    pub chat_name: Option<String>,
+    pub sender_name: Option<String>,
+    /// Total matches of the filter (for paging).
+    pub total: i64,
+}
+
+pub fn list_media(conn: &Connection, f: &MediaFilter) -> Result<Vec<MediaItem>> {
+    let sender = f.sender.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let only_me = sender.is_some_and(|s| s.eq_ignore_ascii_case("me"));
+    let like = sender.filter(|_| !only_me).map(|s| format!("%{}%", escape_like(s)));
+    let digits: String = sender.unwrap_or_default().chars().filter(char::is_ascii_digit).collect();
+    let digits_like = (digits.len() >= 5 && !only_me).then(|| format!("%{digits}%"));
+    let not_downloaded = f.statuses.iter().any(|s| s == "not_downloaded");
+    let statuses = f.statuses.join(",");
+    let kinds = f.kinds.join(",");
+    let readable = crate::access::readable_chat_sql("m.chat_jid");
+    let sql = format!(
+        "SELECT m.rowid, m.chat_jid, m.id, m.sender_jid, m.from_me, m.ts, m.kind, m.text, m.media_mime,
+            m.media_file_name, m.media_size, m.media_status, m.media_error, m.media_attempts,
+            COALESCE(ch.name, cc.full_name, cc.first_name, cc.business_name, cc.push_name),
+            CASE WHEN m.from_me = 1 THEN 'me'
+                 ELSE COALESCE(sc.full_name, sc.first_name, sc.business_name, sc.push_name, m.sender_name) END,
+            count(*) OVER ()
+        FROM messages m
+        LEFT JOIN chats ch ON ch.jid = m.chat_jid
+        LEFT JOIN contacts cc ON cc.jid = m.chat_jid
+        LEFT JOIN contacts sc ON sc.jid = m.sender_jid
+        WHERE m.media_status IS NOT NULL AND m.deleted = 0
+          AND (?1 IS NULL OR m.chat_jid = ?1)
+          AND (?2 IS NULL OR m.ts >= ?2)
+          AND (?3 IS NULL OR m.ts <= ?3)
+          AND (?4 = '' OR instr(',' || ?4 || ',', ',' || m.kind || ',') > 0)
+          AND (?5 = '' OR instr(',' || ?5 || ',', ',' || m.media_status || ',') > 0
+               OR (?6 = 1 AND m.media_status != 'downloaded'))
+          AND (?7 = 1 OR {readable})
+          AND m.chat_jid NOT IN (SELECT jid FROM excluded_chats)
+          AND (?8 = 0 OR m.from_me = 1)
+          AND (?9 IS NULL OR (m.from_me = 0 AND (
+                m.sender_name LIKE ?9 ESCAPE '\\' OR sc.full_name LIKE ?9 ESCAPE '\\'
+                OR sc.first_name LIKE ?9 ESCAPE '\\' OR sc.push_name LIKE ?9 ESCAPE '\\'
+                OR sc.business_name LIKE ?9 ESCAPE '\\'
+                OR (m.chat_jid = m.sender_jid AND (ch.name LIKE ?9 ESCAPE '\\' OR cc.full_name LIKE ?9 ESCAPE '\\'
+                    OR cc.push_name LIKE ?9 ESCAPE '\\'))
+                OR (?10 IS NOT NULL AND (m.sender_jid LIKE ?10 OR sc.phone LIKE ?10)))))
+        ORDER BY m.ts DESC, m.rowid DESC
+        LIMIT ?11 OFFSET ?12"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(
+            params![
+                f.chat_jid,
+                f.from_ts,
+                f.to_ts,
+                kinds,
+                statuses,
+                not_downloaded,
+                f.include_groups,
+                only_me,
+                like,
+                digits_like,
+                f.limit,
+                f.offset
+            ],
+            |r| {
+                Ok(MediaItem {
+                    rowid: r.get(0)?,
+                    chat_jid: r.get(1)?,
+                    id: r.get(2)?,
+                    sender_jid: r.get(3)?,
+                    from_me: r.get(4)?,
+                    ts: r.get(5)?,
+                    kind: r.get(6)?,
+                    text: r.get(7)?,
+                    mime: r.get(8)?,
+                    file_name: r.get(9)?,
+                    size: r.get(10)?,
+                    status: r.get(11)?,
+                    error: r.get(12)?,
+                    attempts: r.get(13)?,
+                    chat_name: r.get(14)?,
+                    sender_name: r.get(15)?,
+                    total: r.get(16)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -2323,5 +2753,183 @@ mod tests {
         db.with(|c| export_encrypted(c, &dest, &keys.messages_db)).unwrap();
         let copy = Db::open(&dest, &keys.messages_db).unwrap();
         assert_eq!(copy.with(|c| read_chat(c, "1@s.whatsapp.net", None, None, 5)).unwrap().len(), 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn media_msg(
+        chat: &str,
+        id: &str,
+        ts: i64,
+        kind: &str,
+        status: &str,
+        sender: &str,
+        sender_name: Option<&str>,
+        file_name: Option<&str>,
+    ) -> NewMessage {
+        let from_me = sender == "me@s.whatsapp.net";
+        NewMessage {
+            chat_jid: chat.into(),
+            id: id.into(),
+            sender_jid: Some(sender.into()),
+            sender_name: if from_me { Some("me".into()) } else { sender_name.map(str::to_string) },
+            from_me,
+            ts,
+            kind: kind.into(),
+            text: file_name.map(|f| format!("see attached\n[file: {f}]")),
+            media_mime: Some("application/octet-stream".into()),
+            media_file_name: file_name.map(str::to_string),
+            media_size: Some(2048),
+            media_status: Some(status.into()),
+            raw: Some(vec![1, 2, 3]),
+            source: "history".into(),
+            ..Default::default()
+        }
+    }
+
+    fn rowid_of(c: &Connection, id: &str) -> i64 {
+        c.query_row("SELECT rowid FROM messages WHERE id = ?1", params![id], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn recovery_queue_selection_order_and_progress() {
+        let (_d, db) = temp_db();
+        let a = "15550001111@s.whatsapp.net";
+        let g = "120363000000000001@g.us";
+        db.with(|c| {
+            for m in [
+                media_msg(a, "F1", 100, "image", "failed", a, None, None),
+                media_msg(a, "F2", 300, "video", "failed", a, None, None),
+                media_msg(a, "U1", 200, "image", "unavailable", a, None, None),
+                media_msg(a, "D1", 250, "image", "downloaded", a, None, None),
+                media_msg(a, "S1", 260, "image", "skipped", a, None, None),
+                media_msg(g, "G1", 400, "document", "failed", a, None, Some("x.pdf")),
+                media_msg("15550009999@s.whatsapp.net", "O1", 50, "image", "failed", "15550009999@s.whatsapp.net", None, None),
+            ] {
+                insert_message(c, &m)?;
+            }
+            // Filter: failed media since ts 100, groups excluded.
+            let r = queue_media_recovery(
+                c,
+                &RecoverySelection { from_ts: Some(100), include_groups: false, ..Default::default() },
+            )?;
+            assert_eq!((r.matched, r.queued, r.already_queued), (2, 2, 0));
+            let batch = kv_get(c, RECOVERY_BATCH_KEY)?.unwrap();
+            // Queueing again is idempotent; with groups and unavailable it adds G1 and U1.
+            let r = queue_media_recovery(
+                c,
+                &RecoverySelection { from_ts: Some(100), include_groups: true, include_unavailable: true, ..Default::default() },
+            )?;
+            assert_eq!((r.matched, r.queued, r.already_queued), (4, 2, 2));
+            assert_eq!(kv_get(c, RECOVERY_BATCH_KEY)?.unwrap(), batch, "same batch while the queue is busy");
+            // Explicit ids: skipped media can be queued; downloaded/unknown are reported.
+            let r = queue_media_recovery(
+                c,
+                &RecoverySelection {
+                    message_ids: vec!["S1".into(), "D1".into(), "NOPE".into(), "F1".into()],
+                    chat_jid: Some(a.into()),
+                    include_groups: true,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!((r.queued, r.already_queued, r.already_downloaded), (1, 1, 1));
+            assert_eq!(r.not_found, vec!["NOPE".to_string()]);
+
+            // Newest first; rows in flight and deferred ones are skipped.
+            let t = now();
+            let next = next_media_recovery(c, t, &[])?.unwrap();
+            assert_eq!(next, rowid_of(c, "G1"));
+            assert_eq!(next_media_recovery(c, t, &[next])?.unwrap(), rowid_of(c, "F2"));
+            set_recovery_retry(c, rowid_of(c, "G1"), Some(t + 900))?;
+            assert_eq!(next_media_recovery(c, t, &[])?.unwrap(), rowid_of(c, "F2"));
+            assert_eq!(next_media_recovery(c, t + 901, &[])?.unwrap(), rowid_of(c, "G1"));
+
+            // Attempts and outcomes.
+            let f2 = rowid_of(c, "F2");
+            assert_eq!(begin_media_attempt(c, f2, true)?, (1, 1));
+            assert_eq!(begin_media_attempt(c, f2, false)?, (2, 1));
+            mark_reupload_requested(c, f2)?;
+            let p = recovery_progress(c)?;
+            assert_eq!((p.waiting, p.deferred, p.in_progress, p.reupload_requests_24h), (5, 1, 1, 1));
+            assert_eq!(reupload_times_since(c, t - 10)?.len(), 1);
+            set_media_result(c, f2, "downloaded", Some("ab/x.enc"), Some("00"), Some(10), None)?;
+            set_recovery_retry(c, f2, None)?;
+            let u1 = rowid_of(c, "U1");
+            set_media_result(c, u1, "unavailable", None, None, None, Some("gone"))?;
+            set_recovery_retry(c, u1, None)?;
+            let p = recovery_progress(c)?;
+            assert_eq!((p.waiting, p.recovered, p.unavailable, p.failed, p.in_progress), (3, 1, 1, 0, 0));
+            assert!(p.batch_started_at.is_some());
+
+            // A restart releases interrupted requests.
+            mark_reupload_requested(c, rowid_of(c, "F1"))?;
+            assert_eq!(reset_interrupted_reuploads(c)?, 1);
+            let counts = media_status_counts(c)?;
+            assert!(counts.contains(&("failed".to_string(), 3)), "{counts:?}");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn list_media_filters() {
+        let (_d, db) = temp_db();
+        let beni = "972501111111@s.whatsapp.net";
+        let dana = "972502222222@s.whatsapp.net";
+        let g = "120363000000000001@g.us";
+        let me = "me@s.whatsapp.net";
+        db.with(|c| {
+            for m in [
+                media_msg(beni, "B1", 1_000, "document", "downloaded", beni, Some("Beni"), Some("invoice.pdf")),
+                media_msg(beni, "B2", 2_000, "image", "failed", beni, Some("Beni"), None),
+                media_msg(g, "B3", 3_000, "document", "failed", beni, None, Some("plan.docx")),
+                media_msg(g, "D1", 4_000, "document", "downloaded", dana, Some("Dana"), Some("menu.pdf")),
+                media_msg(beni, "M1", 5_000, "voice", "downloaded", me, None, None),
+                media_msg(beni, "OLD", 10, "document", "downloaded", beni, None, Some("old.pdf")),
+            ] {
+                insert_message(c, &m)?;
+            }
+            insert_message(c, &msg(beni, "T1", "just text", 1_500, false))?;
+            // Beni's saved contact name, so his group media (no push name) matches too.
+            upsert_contact(c, &ContactUpdate { jid: beni.into(), full_name: Some("Beni Cohen".into()), ..Default::default() })?;
+            let ids = |f: &MediaFilter| -> Result<Vec<String>> {
+                Ok(list_media(c, f)?.into_iter().map(|i| i.id).collect())
+            };
+            let base = MediaFilter { include_groups: true, limit: 50, ..Default::default() };
+            assert_eq!(ids(&base)?, ["M1", "D1", "B3", "B2", "B1", "OLD"]);
+            // "All documents Beni sent since ts 500."
+            let f = MediaFilter {
+                kinds: vec!["document".into()],
+                sender: Some("beni".into()),
+                from_ts: Some(500),
+                ..base.clone()
+            };
+            assert_eq!(ids(&f)?, ["B3", "B1"]);
+            let items = list_media(c, &f)?;
+            assert_eq!(items[0].sender_name.as_deref(), Some("Beni Cohen"));
+            assert_eq!(items[1].file_name.as_deref(), Some("invoice.pdf"));
+            assert_eq!(items[0].total, 2);
+            // By phone number, groups off, status filters, "me", chat, paging.
+            let f = MediaFilter { sender: Some("+972 50-111-1111".into()), include_groups: false, ..base.clone() };
+            assert_eq!(ids(&f)?, ["B2", "B1", "OLD"]);
+            let f = MediaFilter { statuses: vec!["not_downloaded".into()], ..base.clone() };
+            assert_eq!(ids(&f)?, ["B3", "B2"]);
+            let f = MediaFilter { statuses: vec!["failed".into(), "downloaded".into()], kinds: vec!["image".into(), "voice".into()], ..base.clone() };
+            assert_eq!(ids(&f)?, ["M1", "B2"]);
+            let f = MediaFilter { sender: Some("me".into()), ..base.clone() };
+            assert_eq!(ids(&f)?, ["M1"]);
+            let f = MediaFilter { chat_jid: Some(g.into()), ..base.clone() };
+            assert_eq!(ids(&f)?, ["D1", "B3"]);
+            let f = MediaFilter { limit: 2, offset: 2, ..base.clone() };
+            let page = list_media(c, &f)?;
+            assert_eq!(page.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["B3", "B2"]);
+            assert_eq!(page[0].total, 6);
+            // Direct-chat media matches the chat's name even without stored sender names.
+            upsert_chat_name(c, dana, "Dana Levi")?;
+            insert_message(c, &media_msg(dana, "D2", 6_000, "image", "downloaded", dana, None, None))?;
+            let f = MediaFilter { sender: Some("Levi".into()), ..base.clone() };
+            assert_eq!(ids(&f)?, ["D2"]);
+            Ok(())
+        })
+        .unwrap();
     }
 }

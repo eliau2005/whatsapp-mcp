@@ -122,6 +122,11 @@ enum Command {
         #[arg(long, default_value = "admin")]
         account: String,
     },
+    /// Read-only diagnostics.
+    Diag {
+        #[command(subcommand)]
+        what: DiagCmd,
+    },
     /// Generate a random master database key.
     GenKey,
     /// Exit 0 if the local server reports healthy (for container health checks).
@@ -129,6 +134,17 @@ enum Command {
         /// Also require an active WhatsApp connection.
         #[arg(long)]
         require_connected: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DiagCmd {
+    /// Media download results per month: downloaded / failed / other, CDN 403
+    /// vs 404/410, and whether failed links had expired (`oe=`).
+    Media {
+        /// Account (name, id or phone number); needed when there are several.
+        #[arg(long)]
+        account: Option<String>,
     },
 }
 
@@ -223,6 +239,7 @@ fn main() -> Result<()> {
             Command::Allowlist { action, account } => allowlist(config, action, account.as_deref()),
             Command::Unread { limit, json, account } => unread(config, limit, json, account.as_deref()),
             Command::Backup { action } => backup_cmd(config, action),
+            Command::Diag { what: DiagCmd::Media { account } } => diag_media(config, account.as_deref()),
             Command::Healthcheck { require_connected } => healthcheck(config, require_connected).await,
             Command::HashPassword | Command::TotpSetup { .. } | Command::GenKey => unreachable!(),
         }
@@ -767,6 +784,37 @@ fn allowlist(config: Config, action: AllowlistCmd, account: Option<&str>) -> Res
                     println!("{e}\t(config file)");
                 }
             }
+        }
+        Ok(())
+    })
+}
+
+/// `diag media`: read-only report on the account database (safe while the server runs).
+fn diag_media(config: Config, account: Option<&str>) -> Result<()> {
+    let secrets = config.secrets()?;
+    let keys = Keys::derive(&secrets.db_key);
+    let (row, db) = open_account_cli(&config, &keys, account)?;
+    println!("account: {}", row.label);
+    db.with(|c| {
+        let report = wa::recovery::diag_media(c, db::now())?;
+        print!("{}", wa::recovery::render_diag(&report));
+        println!("\nmedia by status:");
+        for (status, n) in db::media_status_counts(c)? {
+            println!("{n:>8}  {status}");
+        }
+        let p = db::recovery_progress(c)?;
+        println!(
+            "\nrecovery queue: {} waiting ({} deferred), {} re-upload requests in the last 24h",
+            p.waiting, p.deferred, p.reupload_requests_24h
+        );
+        if let Some(b) = p.batch_started_at {
+            println!(
+                "since {}: {} recovered, {} unavailable, {} failed",
+                mcp::fmt_ts(b),
+                p.recovered,
+                p.unavailable,
+                p.failed
+            );
         }
         Ok(())
     })

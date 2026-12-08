@@ -90,6 +90,14 @@ download_history_media = true
 download_concurrency = 4
 signed_url_ttl_secs = 300          # validity of download_media links
 max_inline_image_bytes = 3500000   # larger images are returned as links
+# Recovery of media whose CDN link expired or was deleted: the server asks your
+# phone to re-upload the file (like WhatsApp Web does). The phone must be online.
+recovery_enabled = true            # background queue (retry_media tool / dashboard)
+recovery_interval_secs = 5         # at most one re-upload request per this many seconds
+recovery_daily_cap = 500           # background re-upload requests per 24 h (on-demand download_media is not capped)
+recovery_max_attempts = 3          # per message, then it stays "failed"
+recovery_offline_backoff_secs = 600  # pause the queue when the phone does not answer
+recovery_auto_max_age_days = 30    # new failures younger than this are queued automatically (0 = never)
 
 [webhook]
 # Slack/Discord/ntfy-compatible JSON POST on disconnects, logout, pairing, approvals.
