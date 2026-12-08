@@ -57,12 +57,24 @@ allowlist = []                     # e.g. ["+15551234567"]
 approval_ttl_secs = 86400
 # Allow send_file to fetch URLs on private/local networks (SSRF risk).
 allow_private_url_fetch = false
-# Initial state of Claude's access to group chats. Switch at runtime in /admin
-# or with `whatsapp-mcp groups on|off` (the runtime choice wins once made).
-groups_enabled = true
+# Group chats are private by default: Claude sees only the groups you share,
+# each with level none / read / read_write, chosen in /admin/groups or with
+# `whatsapp-mcp groups set <jid|name> read`. (The old `groups_enabled`
+# switch is ignored.) Chats you exclude (/admin/exclusions or
+# `whatsapp-mcp exclude add`) are never stored, shown or messaged.
 # Let Claude send read receipts (blue ticks) with the mark_read tool.
 # Off by default: reading chats through Claude never marks them as read.
 allow_mark_read = false
+# Redact sensitive numbers in message content returned to Claude:
+# Israeli ID numbers -> [ID redacted], phone numbers -> [phone redacted].
+# Chat/contact JIDs and phone= fields are not redacted.
+redact_ids = true
+redact_phone_numbers = true
+# Two-step sending: prepare_send returns a preview + single-use token,
+# confirm_send sends exactly that. When true, send_message/send_file are
+# not offered to Claude.
+require_send_confirmation = true
+send_confirmation_ttl_secs = 600   # token validity
 
 [media]
 max_download_bytes = 104857600     # media larger than this is not auto-downloaded

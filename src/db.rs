@@ -181,6 +181,45 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE messages ADD COLUMN wire_chat_jid TEXT;
     ALTER TABLE messages ADD COLUMN wire_sender_jid TEXT;
     "#,
+    r#"
+    -- access control: per-group access levels, excluded chats, two-step sends
+    -- Groups without a row have no access (level "none").
+    CREATE TABLE group_access (
+        jid TEXT PRIMARY KEY,
+        level TEXT NOT NULL CHECK (level IN ('read', 'read_write')),
+        updated_at INTEGER NOT NULL,
+        updated_by TEXT NOT NULL
+    );
+    -- Chats that are never stored, shown or messaged.
+    CREATE TABLE excluded_chats (
+        jid TEXT PRIMARY KEY,
+        note TEXT,
+        added_at INTEGER NOT NULL,
+        added_by TEXT NOT NULL
+    );
+    -- Files of purged data, deleted from disk by the next sweep.
+    CREATE TABLE media_trash (
+        path TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('media', 'staged')),
+        PRIMARY KEY (path, kind)
+    );
+    -- prepare_send -> confirm_send: the exact payload, bound to a client and account.
+    CREATE TABLE staged_sends (
+        token_hash TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        client_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        target_jid TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        file_path TEXT,
+        digest TEXT NOT NULL,
+        status TEXT NOT NULL,
+        decided_at INTEGER
+    );
+    CREATE INDEX staged_sends_status ON staged_sends(status, expires_at);
+    ALTER TABLE chats ADD COLUMN participant_count INTEGER;
+    "#,
 ];
 
 pub fn now() -> i64 {
@@ -435,6 +474,10 @@ pub fn insert_message(conn: &Connection, m: &NewMessage) -> Result<Option<i64>> 
         (Some(orig), Some(canon)) if orig != canon => Some(orig.clone()),
         _ => None,
     };
+    // Excluded chats are never stored (live, offline, history or sent).
+    if crate::access::is_excluded(conn, &chat_jid)? {
+        return Ok(None);
+    }
     let m = &NewMessage {
         chat_jid,
         sender_jid,
@@ -536,6 +579,9 @@ pub fn apply_revoke(conn: &Connection, chat_jid: &str, id: &str) -> Result<()> {
 
 pub fn upsert_chat_name(conn: &Connection, jid: &str, name: &str) -> Result<()> {
     let jid = &canonical_jid(conn, jid)?;
+    if crate::access::is_excluded(conn, jid)? {
+        return Ok(());
+    }
     conn.execute(
         "INSERT INTO chats (jid, name, is_group, updated_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(jid) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at",
@@ -552,6 +598,9 @@ pub fn set_chat_meta(
     last_ts: Option<i64>,
 ) -> Result<()> {
     let jid = &canonical_jid(conn, jid)?;
+    if crate::access::is_excluded(conn, jid)? {
+        return Ok(());
+    }
     conn.execute(
         "INSERT INTO chats (jid, is_group, unread_count, archived, last_message_at, updated_at)
          VALUES (?1, ?2, COALESCE(?3, 0), COALESCE(?4, 0), ?5, ?6)
@@ -668,6 +717,11 @@ pub fn record_lid_mapping(conn: &Connection, lid_user: &str, pn_user: &str) -> R
     // Allowlist entries follow the person.
     conn.execute("UPDATE OR IGNORE allowlist SET jid = ?2 WHERE jid = ?1", params![lid, pn])?;
     conn.execute("DELETE FROM allowlist WHERE jid = ?1", params![lid])?;
+
+    // Data that arrived under the LID before we knew it is an excluded person.
+    if crate::access::is_excluded(conn, &pn)? {
+        crate::access::purge_chat_data(conn, &pn)?;
+    }
     Ok(moved)
 }
 
@@ -712,6 +766,9 @@ pub struct ContactUpdate {
 
 pub fn upsert_contact(conn: &Connection, c: &ContactUpdate) -> Result<()> {
     let canonical = canonical_jid(conn, &c.jid)?;
+    if crate::access::is_excluded(conn, &canonical)? {
+        return Ok(());
+    }
     let mut c = c.clone();
     if canonical != c.jid {
         c.lid = c.jid.strip_suffix("@lid").map(str::to_string);
@@ -779,9 +836,10 @@ pub fn search_contacts(conn: &Connection, query: &str, limit: i64) -> Result<Vec
     };
     let mut stmt = conn.prepare(
         "SELECT jid, phone, lid, push_name, full_name, first_name, business_name FROM contacts
-         WHERE full_name LIKE ?1 ESCAPE '\\' OR first_name LIKE ?1 ESCAPE '\\'
+         WHERE (full_name LIKE ?1 ESCAPE '\\' OR first_name LIKE ?1 ESCAPE '\\'
             OR push_name LIKE ?1 ESCAPE '\\' OR business_name LIKE ?1 ESCAPE '\\'
-            OR phone LIKE ?2 OR jid LIKE ?2
+            OR phone LIKE ?2 OR jid LIKE ?2)
+           AND jid NOT IN (SELECT jid FROM excluded_chats)
          ORDER BY (full_name IS NULL), full_name, push_name LIMIT ?3",
     )?;
     let rows = stmt
@@ -855,9 +913,12 @@ pub fn list_chats(
            AND (?2 = 0 OR c.unread_count > 0)
            AND (?3 = 1 OR c.archived = 0)
            AND (?6 = 1 OR c.is_group = 0)
+           AND {readable}
+           AND (c.pn_jid IS NULL OR c.pn_jid NOT IN (SELECT jid FROM excluded_chats))
            AND c.last_message_at IS NOT NULL
          ORDER BY c.last_message_at DESC
-         LIMIT ?4 OFFSET ?5"
+         LIMIT ?4 OFFSET ?5",
+        readable = crate::access::readable_chat_sql("c.jid"),
     ))?;
     let rows = stmt
         .query_map(
@@ -936,7 +997,9 @@ pub fn search_messages(conn: &Connection, p: &SearchParams<'_>) -> Result<Vec<Me
            AND (?4 IS NULL OR m.ts <= ?4)
            AND m.deleted = 0
            AND (?6 = 1 OR m.chat_jid NOT LIKE '%@g.us')
-         ORDER BY rank LIMIT ?5"
+           AND {readable}
+         ORDER BY rank LIMIT ?5",
+        readable = crate::access::readable_chat_sql("m.chat_jid"),
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
@@ -1428,6 +1491,135 @@ pub fn allowlist_list(conn: &Connection) -> Result<Vec<AllowEntry>> {
 }
 
 // ---------------------------------------------------------------------------
+// Group metadata
+// ---------------------------------------------------------------------------
+
+/// Record a group's member count (from group metadata).
+pub fn set_group_participants(conn: &Connection, jid: &str, count: i64) -> Result<()> {
+    if crate::access::is_excluded(conn, jid)? {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO chats (jid, is_group, participant_count, updated_at) VALUES (?1, 1, ?2, ?3)
+         ON CONFLICT(jid) DO UPDATE SET participant_count = excluded.participant_count",
+        params![jid, count, now()],
+    )?;
+    Ok(())
+}
+
+/// Groups whose member count is not known yet (most recent first).
+pub fn groups_missing_info(conn: &Connection, limit: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT jid FROM chats WHERE is_group = 1 AND last_message_at IS NOT NULL
+           AND participant_count IS NULL
+         ORDER BY last_message_at DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
+// Staged sends (prepare_send -> confirm_send)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct StagedSend {
+    pub token_hash: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub client_id: String,
+    pub account_id: String,
+    pub target_jid: String,
+    pub payload: String,
+    pub file_path: Option<String>,
+    pub digest: String,
+    /// `staged`, `confirmed`, `expired` or `purged`.
+    pub status: String,
+}
+
+const STAGED_COLS: &str =
+    "token_hash, created_at, expires_at, client_id, account_id, target_jid, payload, file_path, digest, status";
+
+pub fn insert_staged(conn: &Connection, s: &StagedSend) -> Result<()> {
+    conn.execute(
+        &format!("INSERT INTO staged_sends ({STAGED_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
+        params![
+            s.token_hash, s.created_at, s.expires_at, s.client_id, s.account_id, s.target_jid, s.payload,
+            s.file_path, s.digest, s.status
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_staged(conn: &Connection, token_hash: &str) -> Result<Option<StagedSend>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {STAGED_COLS} FROM staged_sends WHERE token_hash = ?1"),
+            params![token_hash],
+            |r| {
+                Ok(StagedSend {
+                    token_hash: r.get(0)?,
+                    created_at: r.get(1)?,
+                    expires_at: r.get(2)?,
+                    client_id: r.get(3)?,
+                    account_id: r.get(4)?,
+                    target_jid: r.get(5)?,
+                    payload: r.get(6)?,
+                    file_path: r.get(7)?,
+                    digest: r.get(8)?,
+                    status: r.get(9)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Atomically consume a staged send. Returns false if it was already used,
+/// expired, or belongs to another client (prevents double sends).
+pub fn claim_staged(conn: &Connection, token_hash: &str, client_id: &str) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE staged_sends SET status = 'confirmed', decided_at = ?3, file_path = NULL
+         WHERE token_hash = ?1 AND client_id = ?2 AND status = 'staged' AND expires_at > ?3",
+        params![token_hash, client_id, now()],
+    )? > 0)
+}
+
+/// Mark one staged send expired; returns its staged file, if any.
+pub fn expire_staged_one(conn: &Connection, token_hash: &str) -> Result<Option<String>> {
+    let file: Option<Option<String>> = conn
+        .query_row(
+            "SELECT file_path FROM staged_sends WHERE token_hash = ?1 AND status = 'staged'",
+            params![token_hash],
+            |r| r.get(0),
+        )
+        .optional()?;
+    conn.execute(
+        "UPDATE staged_sends SET status = 'expired', decided_at = ?2, file_path = NULL
+         WHERE token_hash = ?1 AND status = 'staged'",
+        params![token_hash, now()],
+    )?;
+    Ok(file.flatten())
+}
+
+/// Expire every stale staged send; returns `(target, staged file)` per expired entry.
+pub fn expire_staged(conn: &Connection) -> Result<Vec<(String, Option<String>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT target_jid, file_path FROM staged_sends WHERE status = 'staged' AND expires_at <= ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![now()], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, Option<String>)>>>()?;
+    conn.execute(
+        "UPDATE staged_sends SET status = 'expired', decided_at = ?1, file_path = NULL
+         WHERE status = 'staged' AND expires_at <= ?1",
+        params![now()],
+    )?;
+    Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
 // Key/value state
 // ---------------------------------------------------------------------------
 
@@ -1443,6 +1635,10 @@ pub fn kv_set(conn: &Connection, k: &str, v: &str) -> Result<()> {
         params![k, v],
     )?;
     Ok(())
+}
+
+pub fn kv_delete(conn: &Connection, k: &str) -> Result<bool> {
+    Ok(conn.execute("DELETE FROM kv WHERE k = ?1", params![k])? > 0)
 }
 
 #[cfg(test)]
@@ -1549,6 +1745,8 @@ mod tests {
         db.with(|c| {
             insert_message(c, &msg("1@s.whatsapp.net", "A", "dm hello", 10, false))?;
             insert_message(c, &msg("120363000000000001@g.us", "G", "group hello", 20, false))?;
+            assert_eq!(list_chats(c, None, false, false, true, 10, 0)?.len(), 1, "groups are unshared by default");
+            crate::access::set_group_level(c, "120363000000000001@g.us", crate::access::GroupLevel::Read, "test")?;
             assert_eq!(list_chats(c, None, false, false, true, 10, 0)?.len(), 2);
             let only_dm = list_chats(c, None, false, false, false, 10, 0)?;
             assert_eq!(only_dm.len(), 1);
@@ -1580,6 +1778,7 @@ mod tests {
             upsert_chat_name(c, LID, "Dana L")?;
             // A group message whose sender is addressed by LID.
             insert_message(c, &NewMessage { sender_jid: Some(LID.into()), ..msg("120363000000000009@g.us", "G1", "group hi", 30, false) })?;
+            crate::access::set_group_level(c, "120363000000000009@g.us", crate::access::GroupLevel::Read, "test")?;
             assert_eq!(list_chats(c, None, false, false, true, 10, 0)?.len(), 3);
             assert_eq!(unmapped_lids(c)?, vec![LID.to_string()]);
 

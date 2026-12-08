@@ -830,6 +830,24 @@ impl Inner {
                     self.media.remove_staged(&f);
                 }
             }
+            // Unconfirmed two-step sends (audited) and files of purged chats.
+            let expired = self
+                .db
+                .call(|c| {
+                    let rows = db::expire_staged(c)?;
+                    for (target, _) in &rows {
+                        db::audit(c, "system", "confirm_send", Some(target), None, "expired", &serde_json::json!({}))?;
+                    }
+                    Ok(rows)
+                })
+                .await;
+            for f in expired.unwrap_or_default().into_iter().filter_map(|(_, f)| f) {
+                self.media.remove_staged(&f);
+            }
+            let media = self.media.clone();
+            if let Err(e) = self.db.call(move |c| crate::access::sweep_trash(c, &media)).await {
+                tracing::warn!(error = %e, "deleting purged media failed");
+            }
             if self.status.borrow().state == ConnState::Connected {
                 self.enqueue_pending_media().await;
             }
@@ -1199,8 +1217,18 @@ impl Inner {
             if total > 0 {
                 tracing::info!(unmapped = total, resolved, "LID identity backfill finished");
             }
-            // Fetch subjects of groups we only know by id.
-            let groups = self.db.call(|c| db::unnamed_groups(c, 50)).await.unwrap_or_default();
+            // Fetch subjects (and member counts) of groups we only know by id.
+            let groups = self
+                .db
+                .call(|c| {
+                    let mut g = db::unnamed_groups(c, 50)?;
+                    g.extend(db::groups_missing_info(c, 50)?);
+                    g.sort();
+                    g.dedup();
+                    Ok(g)
+                })
+                .await
+                .unwrap_or_default();
             for g in groups {
                 self.clone().maybe_fetch_group_name(g, false);
             }
@@ -1221,12 +1249,20 @@ impl Inner {
             let Ok(parsed) = jid.parse::<Jid>() else { return };
             match client.groups().fetch_metadata(&parsed).await {
                 Ok(meta) => {
-                    if let Some(subject) = meta.subject.filter(|s| !s.is_empty()) {
-                        let _ = self
-                            .db
-                            .call(move |c| db::upsert_chat_name(c, &jid, &subject))
-                            .await;
-                    }
+                    let members = meta.participants.len() as i64;
+                    let subject = meta.subject.filter(|s| !s.is_empty());
+                    let _ = self
+                        .db
+                        .call(move |c| {
+                            if let Some(subject) = subject {
+                                db::upsert_chat_name(c, &jid, &subject)?;
+                            }
+                            if members > 0 {
+                                db::set_group_participants(c, &jid, members)?;
+                            }
+                            Ok(())
+                        })
+                        .await;
                 }
                 Err(e) => tracing::debug!(error = %e, "group metadata fetch failed"),
             }

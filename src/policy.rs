@@ -1,10 +1,16 @@
-//! Outgoing message policy. Every send attempt goes through here and is audited:
+//! Outgoing message policy. Every send attempt goes through [`Policy::submit`]
+//! and is audited:
 //!
-//! 1. group chats can be switched off entirely (runtime toggle);
+//! 1. access: excluded chats can never be messaged, and groups need the
+//!    `read_write` level ([`crate::access`]);
 //! 2. recipients must have appeared in stored history, be allowlisted, or the
 //!    send is parked for explicit human approval in the admin dashboard;
 //! 3. global and per-chat rate limits apply;
 //! 4. the outcome (sent / pending / blocked / rate-limited / failed) is logged.
+//!
+//! Two-step sending ([`Policy::prepare`] / [`Policy::confirm`]) stages the
+//! exact payload server-side behind a single-use token and then hands it to
+//! [`Policy::submit`], so every rule is checked again at confirmation time.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -14,43 +20,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::access::{self, Denied, Need};
 use crate::config::Config;
-use crate::db::{self, Db, PendingSend};
+use crate::db::{self, Db, PendingSend, StagedSend};
 use crate::ident;
 use crate::media::MediaStore;
 use crate::ratelimit::Limiter;
 use crate::wa::{OutgoingFile, QuoteRef, SentInfo, Wa};
 use crate::webhook::Webhook;
-
-const KV_GROUPS: &str = "groups_enabled";
-
-pub fn groups_enabled_sync(conn: &rusqlite::Connection, cfg: &Config) -> Result<bool> {
-    Ok(match db::kv_get(conn, KV_GROUPS)?.as_deref() {
-        Some("1") => true,
-        Some("0") => false,
-        _ => cfg.policy.groups_enabled,
-    })
-}
-
-pub fn set_groups_enabled_sync(conn: &rusqlite::Connection, enabled: bool, actor: &str) -> Result<()> {
-    db::kv_set(conn, KV_GROUPS, if enabled { "1" } else { "0" })?;
-    db::audit(
-        conn,
-        actor,
-        "set_group_access",
-        None,
-        None,
-        if enabled { "enabled" } else { "disabled" },
-        &json!({}),
-    )
-}
-
-pub async fn groups_enabled(db: &Db, cfg: &Arc<Config>) -> bool {
-    let cfg = cfg.clone();
-    db.call(move |c| groups_enabled_sync(c, &cfg))
-        .await
-        .unwrap_or(false) // fail closed
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -70,14 +47,14 @@ pub enum Payload {
 }
 
 impl Payload {
-    fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> &'static str {
         match self {
             Payload::Text { .. } => "text",
             Payload::File { .. } => "file",
         }
     }
 
-    fn reply_to(&self) -> Option<&str> {
+    pub fn reply_to(&self) -> Option<&str> {
         match self {
             Payload::Text { reply_to, .. } | Payload::File { reply_to, .. } => reply_to.as_deref(),
         }
@@ -107,6 +84,20 @@ impl Payload {
 pub enum Outcome {
     Sent(SentInfo),
     PendingApproval { id: String, expires_at: i64 },
+}
+
+/// A send staged by [`Policy::prepare`].
+pub struct Prepared {
+    pub token: String,
+    pub expires_at: i64,
+    /// Whether the recipient is known (otherwise confirming parks it for approval).
+    pub known: bool,
+}
+
+/// Binds the staged payload: target, payload JSON and file content.
+fn staged_digest(target: &str, payload_json: &str, file: Option<&[u8]>) -> String {
+    let file_hash = file.map(crate::crypto::sha256_hex).unwrap_or_default();
+    crate::crypto::sha256_hex(format!("{target}\n{payload_json}\n{file_hash}").as_bytes())
 }
 
 pub struct Policy {
@@ -178,12 +169,24 @@ impl Policy {
             .await
     }
 
+    /// Whether `target` may be written to at all: not excluded (in any of its
+    /// phone-number / LID identities) and, for groups, shared `read_write`.
+    pub async fn check_target(&self, target: &str) -> Option<Denied> {
+        for jid in self.wa.alternate_jids(target).await {
+            if let Some(d) = access::check_db(&self.db, &jid, Need::Write).await {
+                return Some(d);
+            }
+        }
+        None
+    }
+
     /// Submit an outgoing message on behalf of `actor` (OAuth client id or admin).
+    /// The single choke point for everything that sends.
     pub async fn submit(&self, actor: &str, target: &str, payload: Payload, file: Option<Vec<u8>>) -> Result<Outcome> {
         let action = format!("send_{}", payload.kind());
-        if ident::is_group(target) && !groups_enabled(&self.db, &self.cfg).await {
-            self.audit(actor, &action, target, None, "blocked_groups_disabled", payload.summary()).await;
-            bail!("access to group chats is switched off by the owner");
+        if let Some(denied) = self.check_target(target).await {
+            self.audit(actor, &action, target, None, denied.audit_status(), payload.summary()).await;
+            return Err(denied.into());
         }
         if !self.is_known(target).await? {
             let id = format!("ap_{}", crate::crypto::random_token(12));
@@ -319,6 +322,16 @@ impl Policy {
             Some(name) => Some(self.media.take_staged(name).await?),
             None => None,
         };
+        // Access may have changed since the send was parked.
+        if let Some(denied) = self.check_target(&p.target_jid).await {
+            let id_owned = id.to_string();
+            self.db
+                .call(move |c| db::finish_pending(c, &id_owned, "failed", denied.audit_status()))
+                .await?;
+            self.audit(admin, "approve_send", &p.target_jid, None, denied.audit_status(), json!({ "approval_id": id }))
+                .await;
+            bail!("{}", denied.message());
+        }
         self.audit(admin, "approve_send", &p.target_jid, None, "approved", json!({ "approval_id": id, "requested_by": p.actor }))
             .await;
         let actor = format!("{} (approved by {admin})", p.actor);
@@ -334,6 +347,105 @@ impl Policy {
             .call(move |c| db::finish_pending(c, &id_owned, status, &text))
             .await?;
         result
+    }
+
+    /// Two-step sending, step 1: check the policy, stage the exact payload
+    /// (file encrypted in the staging area) and return a single-use token bound
+    /// to `client_id` and `account_id`. Nothing is sent.
+    pub async fn prepare(
+        &self,
+        client_id: &str,
+        account_id: &str,
+        target: &str,
+        payload: Payload,
+        file: Option<Vec<u8>>,
+    ) -> Result<Prepared> {
+        let actor = format!("oauth:{client_id}");
+        if let Some(denied) = self.check_target(target).await {
+            self.audit(&actor, "prepare_send", target, None, denied.audit_status(), payload.summary()).await;
+            return Err(denied.into());
+        }
+        let known = self.is_known(target).await?;
+        let payload_json = serde_json::to_string(&payload)?;
+        let digest = staged_digest(target, &payload_json, file.as_deref());
+        let file_path = match file {
+            Some(data) => Some(self.media.stage(data).await?),
+            None => None,
+        };
+        let token = format!("st_{}", crate::crypto::random_token(24));
+        let now = db::now();
+        let expires_at = now + self.cfg.policy.send_confirmation_ttl_secs as i64;
+        let staged = StagedSend {
+            token_hash: crate::crypto::token_hash(&token),
+            created_at: now,
+            expires_at,
+            client_id: client_id.to_string(),
+            account_id: account_id.to_string(),
+            target_jid: target.to_string(),
+            payload: payload_json,
+            file_path,
+            digest,
+            status: "staged".into(),
+        };
+        self.db.call(move |c| db::insert_staged(c, &staged)).await?;
+        let mut detail = payload.summary();
+        detail["known_recipient"] = json!(known);
+        detail["expires_at"] = json!(expires_at);
+        self.audit(&actor, "prepare_send", target, None, "prepared", detail).await;
+        Ok(Prepared { token, expires_at, known })
+    }
+
+    /// Two-step sending, step 2: consume the token (once, by the same client
+    /// and account, before it expires) and submit exactly the staged payload.
+    /// Returns the target and the outcome of [`Policy::submit`].
+    pub async fn confirm(&self, client_id: &str, account_id: &str, token: &str) -> Result<(String, Outcome)> {
+        let actor = format!("oauth:{client_id}");
+        let hash = crate::crypto::token_hash(token.trim());
+        let h = hash.clone();
+        let Some(s) = self.db.call(move |c| db::get_staged(c, &h)).await? else {
+            self.audit(&actor, "confirm_send", "", None, "unknown_token", json!({})).await;
+            bail!("unknown confirmation token: call prepare_send again");
+        };
+        let target = s.target_jid.clone();
+        if s.account_id != account_id {
+            self.audit(&actor, "confirm_send", &target, None, "blocked_wrong_account", json!({ "account": account_id })).await;
+            bail!("this token was prepared for a different WhatsApp account");
+        }
+        if s.client_id != client_id {
+            self.audit(&actor, "confirm_send", &target, None, "blocked_wrong_client", json!({ "prepared_by": s.client_id }))
+                .await;
+            bail!("this token was prepared by a different connection and cannot be used here");
+        }
+        match s.status.as_str() {
+            "staged" => {}
+            "expired" => bail!("this token has expired: call prepare_send again"),
+            "purged" => bail!("{}", Denied::NotShared.message()),
+            _ => bail!("this token was already used (each token sends at most once)"),
+        }
+        if s.expires_at <= db::now() {
+            let h = hash.clone();
+            if let Ok(Some(f)) = self.db.call(move |c| db::expire_staged_one(c, &h)).await {
+                self.media.remove_staged(&f);
+            }
+            self.audit(&actor, "confirm_send", &target, None, "expired", json!({ "expired_at": s.expires_at })).await;
+            bail!("this token has expired: call prepare_send again");
+        }
+        let (h, cid) = (hash.clone(), client_id.to_string());
+        if !self.db.call(move |c| db::claim_staged(c, &h, &cid)).await? {
+            bail!("this token was already used (each token sends at most once)");
+        }
+        let data = match &s.file_path {
+            Some(name) => Some(self.media.take_staged(name).await?),
+            None => None,
+        };
+        if staged_digest(&target, &s.payload, data.as_deref()) != s.digest {
+            self.audit(&actor, "confirm_send", &target, None, "integrity_failed", json!({})).await;
+            bail!("the staged message failed its integrity check and was not sent; call prepare_send again");
+        }
+        let payload: Payload = serde_json::from_str(&s.payload)?;
+        self.audit(&actor, "confirm_send", &target, None, "confirmed", payload.summary()).await;
+        let outcome = self.submit(&actor, &target, payload, data).await?;
+        Ok((target, outcome))
     }
 
     pub async fn reject(&self, id: &str, admin: &str) -> Result<()> {
