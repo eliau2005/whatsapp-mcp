@@ -14,6 +14,8 @@ use zeroize::Zeroizing;
 #[derive(Clone)]
 pub struct Webhook {
     inner: Option<Arc<Inner>>,
+    /// (id, label) of the WhatsApp account this handle reports for.
+    account: Option<(String, String)>,
 }
 
 struct Inner {
@@ -37,11 +39,19 @@ impl Webhook {
                     .expect("http client"),
             })
         });
-        Self { inner }
+        Self { inner, account: None }
     }
 
     pub fn disabled() -> Self {
-        Self { inner: None }
+        Self { inner: None, account: None }
+    }
+
+    /// A handle whose notifications name the given account.
+    pub fn for_account(&self, id: &str, label: &str) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            account: Some((id.to_string(), label.to_string())),
+        }
     }
 
     /// Fire-and-forget notification with retries (exponential backoff).
@@ -50,12 +60,16 @@ impl Webhook {
             tracing::debug!(event, "webhook disabled; not sending");
             return;
         };
-        let text = format!("[whatsapp-mcp] {message}");
+        let text = match &self.account {
+            Some((_, label)) => format!("[whatsapp-mcp · {label}] {message}"),
+            None => format!("[whatsapp-mcp] {message}"),
+        };
         let body = json!({
             "event": event,
             "text": text,
             "content": text,
             "instance": inner.instance,
+            "account": self.account.as_ref().map(|(id, label)| json!({ "id": id, "label": label })),
             "timestamp": chrono::Utc::now().to_rfc3339(),
             "detail": detail,
         });

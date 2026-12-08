@@ -11,9 +11,15 @@ pub struct MediaStore {
     key: Key32,
     url_key: Key32,
     public_url: String,
+    /// The account whose media this is; signed URLs are bound to it.
+    account: String,
 }
 
+/// Account id used when a store is not bound to a specific account.
+pub const DEFAULT_ACCOUNT: &str = "main";
+
 impl MediaStore {
+    /// `data_dir` is the account's storage directory (`media/` and `staging/` live in it).
     pub fn new(data_dir: &Path, key: Key32, url_key: Key32, public_url: String) -> Result<Self> {
         let root = data_dir.join("media");
         std::fs::create_dir_all(&root)
@@ -24,7 +30,18 @@ impl MediaStore {
             key,
             url_key,
             public_url,
+            account: DEFAULT_ACCOUNT.to_string(),
         })
+    }
+
+    /// Bind signed URLs to account `id` (`/media/{id}/{rowid}`).
+    pub fn for_account(mut self, id: &str) -> Self {
+        self.account = id.to_string();
+        self
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
     }
 
     /// Encrypt and store `data`; returns the relative path and plaintext SHA-256.
@@ -71,16 +88,17 @@ impl MediaStore {
     /// A URL that serves the decrypted media of message `rowid` until `ttl` elapses.
     pub fn signed_url(&self, rowid: i64, ttl_secs: u64) -> (String, i64) {
         let exp = crate::db::now() + ttl_secs as i64;
-        let sig = crypto::sign(&self.url_key, &format!("media:{rowid}:{exp}"));
+        let account = &self.account;
+        let sig = crypto::sign(&self.url_key, &format!("media:{account}:{rowid}:{exp}"));
         (
-            format!("{}/media/{rowid}?exp={exp}&sig={sig}", self.public_url),
+            format!("{}/media/{account}/{rowid}?exp={exp}&sig={sig}", self.public_url),
             exp,
         )
     }
 
     pub fn verify_url(&self, rowid: i64, exp: i64, sig: &str) -> bool {
         exp >= crate::db::now()
-            && crypto::verify(&self.url_key, &format!("media:{rowid}:{exp}"), sig)
+            && crypto::verify(&self.url_key, &format!("media:{}:{rowid}:{exp}", self.account), sig)
     }
 
     pub fn staging_dir(&self) -> PathBuf {
@@ -175,7 +193,9 @@ mod tests {
     fn store() -> (tempfile::TempDir, MediaStore) {
         let dir = tempfile::tempdir().unwrap();
         let k = Keys::derive("media test master secret, long enough to use");
-        let s = MediaStore::new(dir.path(), k.media.clone(), k.url_signing.clone(), "https://wa.example.com".into()).unwrap();
+        let s = MediaStore::new(dir.path(), k.media.clone(), k.url_signing.clone(), "https://wa.example.com".into())
+            .unwrap()
+            .for_account("acc1");
         (dir, s)
     }
 
@@ -195,9 +215,16 @@ mod tests {
     fn signed_urls_expire_and_bind_rowid() {
         let (_d, s) = store();
         let (url, exp) = s.signed_url(42, 300);
-        assert!(url.starts_with("https://wa.example.com/media/42?exp="));
+        assert!(url.starts_with("https://wa.example.com/media/acc1/42?exp="));
         let sig = url.split("sig=").nth(1).unwrap();
         assert!(s.verify_url(42, exp, sig));
+        // A URL signed for one account is not valid for another.
+        let k = Keys::derive("media test master secret, long enough to use");
+        let dir2 = tempfile::tempdir().unwrap();
+        let other = MediaStore::new(dir2.path(), k.media.clone(), k.url_signing.clone(), "https://wa.example.com".into())
+            .unwrap()
+            .for_account("acc2");
+        assert!(!other.verify_url(42, exp, sig));
         assert!(!s.verify_url(43, exp, sig));
         assert!(!s.verify_url(42, exp + 1, sig));
         let (url, exp) = s.signed_url(42, 0);

@@ -181,19 +181,97 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE messages ADD COLUMN wire_chat_jid TEXT;
     ALTER TABLE messages ADD COLUMN wire_sender_jid TEXT;
     "#,
+    r#"
+    -- chat names from history
+    ALTER TABLE contacts ADD COLUMN username TEXT;
+    "#,
 ];
+
+/// Schema of the server registry database (`server.db`): accounts, OAuth,
+/// admin sessions, per-connection account access and server-level audit.
+/// Message data never lives here; each account has its own database
+/// (which uses [`MIGRATIONS`]).
+const SERVER_MIGRATIONS: &[&str] = &[r#"
+    CREATE TABLE accounts (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL UNIQUE,
+        phone TEXT,
+        key_scheme INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        linked_at INTEGER
+    );
+    CREATE TABLE client_accounts (
+        client_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        PRIMARY KEY (client_id, account_id)
+    );
+    CREATE TABLE oauth_clients (
+        client_id TEXT PRIMARY KEY,
+        secret_hash TEXT,
+        client_name TEXT,
+        redirect_uris TEXT NOT NULL,
+        auth_method TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER
+    );
+    CREATE TABLE oauth_codes (
+        code_hash TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL,
+        redirect_uri TEXT NOT NULL,
+        code_challenge TEXT NOT NULL,
+        scope TEXT,
+        resource TEXT,
+        expires_at INTEGER NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE oauth_tokens (
+        token_hash TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        client_id TEXT NOT NULL,
+        scope TEXT,
+        resource TEXT,
+        family_id TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX oauth_tokens_family ON oauth_tokens(family_id);
+    CREATE INDEX oauth_tokens_client ON oauth_tokens(client_id);
+    -- Single-use account-selection steps of the consent screen.
+    CREATE TABLE oauth_consents (
+        nonce TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE admin_sessions (
+        id_hash TEXT PRIMARY KEY,
+        csrf TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE audit_log (
+        id INTEGER PRIMARY KEY,
+        ts INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT,
+        message_id TEXT,
+        status TEXT NOT NULL,
+        detail TEXT
+    );
+    CREATE INDEX audit_ts ON audit_log(ts);
+    CREATE TABLE kv (
+        k TEXT PRIMARY KEY,
+        v TEXT NOT NULL
+    );
+"#];
 
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
 impl Db {
+    /// Open an account's message database.
     pub fn open(path: &Path, key: &Key32) -> Result<Self> {
-        let conn = open_connection(path, key)?;
-        let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
-        };
-        db.migrate()?;
+        let db = Self::open_with(path, key, MIGRATIONS)?;
         db.with(|c| {
             if kv_get(c, "unread_state_version")?.as_deref() != Some("2") {
                 let tx = c.transaction()?;
@@ -204,15 +282,38 @@ impl Db {
                     tracing::info!(chats = fixed, "repaired unread state");
                 }
             }
+            if kv_get(c, "names_backfill_version")?.as_deref() != Some("1") {
+                let tx = c.transaction()?;
+                let filled = backfill_names(&tx)?;
+                kv_set(&tx, "names_backfill_version", "1")?;
+                tx.commit()?;
+                if filled > 0 {
+                    tracing::info!(updated = filled, "completed contact names from stored history");
+                }
+            }
             Ok(())
         })?;
         Ok(db)
     }
 
-    fn migrate(&self) -> Result<()> {
+    /// Open the server registry database (`server.db`).
+    pub fn open_server(path: &Path, key: &Key32) -> Result<Self> {
+        Self::open_with(path, key, SERVER_MIGRATIONS)
+    }
+
+    fn open_with(path: &Path, key: &Key32, migrations: &[&str]) -> Result<Self> {
+        let conn = open_connection(path, key)?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.migrate(migrations)?;
+        Ok(db)
+    }
+
+    fn migrate(&self, migrations: &[&str]) -> Result<()> {
         let mut conn = self.lock();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+        for (i, sql) in migrations.iter().enumerate().skip(version as usize) {
             let tx = conn.transaction()?;
             tx.execute_batch(sql)
                 .with_context(|| format!("applying migration v{}", i + 1))?;
@@ -422,6 +523,8 @@ pub struct ContactRow {
     pub full_name: Option<String>,
     pub first_name: Option<String>,
     pub business_name: Option<String>,
+    /// WhatsApp username (people who chat by username instead of number).
+    pub username: Option<String>,
 }
 
 /// Insert a message (idempotent on `(chat_jid, id)`) and update the chat summary.
@@ -646,8 +749,8 @@ pub fn record_lid_mapping(conn: &Connection, lid_user: &str, pn_user: &str) -> R
 
     // Contact: one row per person, keyed by the phone number.
     conn.execute(
-        "INSERT INTO contacts (jid, phone, lid, push_name, full_name, first_name, business_name, updated_at)
-         SELECT ?2, ?3, ?4, push_name, full_name, first_name, business_name, ?5 FROM contacts WHERE jid = ?1
+        "INSERT INTO contacts (jid, phone, lid, push_name, full_name, first_name, business_name, username, updated_at)
+         SELECT ?2, ?3, ?4, push_name, full_name, first_name, business_name, username, ?5 FROM contacts WHERE jid = ?1
          ON CONFLICT(jid) DO UPDATE SET
             phone = excluded.phone,
             lid = excluded.lid,
@@ -655,6 +758,7 @@ pub fn record_lid_mapping(conn: &Connection, lid_user: &str, pn_user: &str) -> R
             full_name = COALESCE(contacts.full_name, excluded.full_name),
             first_name = COALESCE(contacts.first_name, excluded.first_name),
             business_name = COALESCE(contacts.business_name, excluded.business_name),
+            username = COALESCE(contacts.username, excluded.username),
             updated_at = excluded.updated_at",
         params![lid, pn, pn_user, lid_user, now()],
     )?;
@@ -708,20 +812,46 @@ pub struct ContactUpdate {
     pub full_name: Option<String>,
     pub first_name: Option<String>,
     pub business_name: Option<String>,
+    pub username: Option<String>,
 }
 
-pub fn upsert_contact(conn: &Connection, c: &ContactUpdate) -> Result<()> {
-    let canonical = canonical_jid(conn, &c.jid)?;
-    let mut c = c.clone();
-    if canonical != c.jid {
-        c.lid = c.jid.strip_suffix("@lid").map(str::to_string);
-        c.phone = canonical.strip_suffix("@s.whatsapp.net").map(str::to_string);
-        c.jid = canonical;
+impl ContactUpdate {
+    /// An update for `jid` with its phone number or LID filled in from the JID.
+    pub fn for_jid(jid: &str) -> Self {
+        let mut c = Self {
+            jid: jid.to_string(),
+            ..Default::default()
+        };
+        if let Some(user) = jid.strip_suffix("@s.whatsapp.net") {
+            c.phone = Some(user.to_string());
+        } else if let Some(user) = jid.strip_suffix("@lid") {
+            c.lid = Some(user.to_string());
+        }
+        c
     }
-    let c = &c;
+
+    fn canonicalized(&self, conn: &Connection) -> Result<Self> {
+        let canonical = canonical_jid(conn, &self.jid)?;
+        let mut c = self.clone();
+        if canonical != c.jid {
+            c.lid = c.jid.strip_suffix("@lid").map(str::to_string);
+            c.phone = canonical.strip_suffix("@s.whatsapp.net").map(str::to_string);
+            c.jid = canonical;
+        }
+        Ok(c)
+    }
+}
+
+fn nonempty(s: &Option<String>) -> Option<&str> {
+    s.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Store names for a contact; known names are replaced by newer ones.
+pub fn upsert_contact(conn: &Connection, c: &ContactUpdate) -> Result<()> {
+    let c = &c.canonicalized(conn)?;
     conn.execute(
-        "INSERT INTO contacts (jid, phone, lid, push_name, full_name, first_name, business_name, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO contacts (jid, phone, lid, push_name, full_name, first_name, business_name, username, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(jid) DO UPDATE SET
             phone = COALESCE(excluded.phone, contacts.phone),
             lid = COALESCE(excluded.lid, contacts.lid),
@@ -729,19 +859,109 @@ pub fn upsert_contact(conn: &Connection, c: &ContactUpdate) -> Result<()> {
             full_name = COALESCE(excluded.full_name, contacts.full_name),
             first_name = COALESCE(excluded.first_name, contacts.first_name),
             business_name = COALESCE(excluded.business_name, contacts.business_name),
+            username = COALESCE(excluded.username, contacts.username),
             updated_at = excluded.updated_at",
         params![
             c.jid,
             c.phone,
             c.lid,
-            c.push_name.as_deref().filter(|s| !s.is_empty()),
-            c.full_name.as_deref().filter(|s| !s.is_empty()),
-            c.first_name.as_deref().filter(|s| !s.is_empty()),
-            c.business_name.as_deref().filter(|s| !s.is_empty()),
+            nonempty(&c.push_name),
+            nonempty(&c.full_name),
+            nonempty(&c.first_name),
+            nonempty(&c.business_name),
+            nonempty(&c.username),
             now()
         ],
     )?;
     Ok(())
+}
+
+/// Store name hints that are possibly stale (names seen on old messages,
+/// a conversation's display name): they only fill names that are missing.
+pub fn fill_contact_names(conn: &Connection, c: &ContactUpdate) -> Result<()> {
+    let c = &c.canonicalized(conn)?;
+    conn.execute(
+        "INSERT INTO contacts (jid, phone, lid, push_name, full_name, first_name, business_name, username, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(jid) DO UPDATE SET
+            phone = COALESCE(contacts.phone, excluded.phone),
+            lid = COALESCE(contacts.lid, excluded.lid),
+            push_name = COALESCE(NULLIF(contacts.push_name, ''), excluded.push_name),
+            full_name = COALESCE(NULLIF(contacts.full_name, ''), excluded.full_name),
+            first_name = COALESCE(NULLIF(contacts.first_name, ''), excluded.first_name),
+            business_name = COALESCE(NULLIF(contacts.business_name, ''), excluded.business_name),
+            username = COALESCE(NULLIF(contacts.username, ''), excluded.username)",
+        params![
+            c.jid,
+            c.phone,
+            c.lid,
+            nonempty(&c.push_name),
+            nonempty(&c.full_name),
+            nonempty(&c.first_name),
+            nonempty(&c.business_name),
+            nonempty(&c.username),
+            now()
+        ],
+    )?;
+    Ok(())
+}
+
+/// One-time completion of names from data stored by earlier versions:
+/// LID identities whose phone number is known (from contact rows) are merged,
+/// and every sender's latest push name from stored messages becomes the
+/// contact's name when none is known. Returns how many rows changed.
+pub fn backfill_names(conn: &Connection) -> Result<usize> {
+    let mut changed = 0;
+    // Contacts that know both identities, but the mapping was never recorded.
+    let pairs: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT lid, phone FROM contacts
+             WHERE lid IS NOT NULL AND phone IS NOT NULL AND lid NOT IN (SELECT lid FROM lid_map)",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    // LID identities still stored separately although their mapping is known.
+    let leftover: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT l.lid, l.pn FROM lid_map l JOIN (
+                SELECT jid AS j FROM chats WHERE jid LIKE '%@lid'
+                UNION SELECT chat_jid FROM messages WHERE chat_jid LIKE '%@lid'
+                UNION SELECT sender_jid FROM messages WHERE sender_jid LIKE '%@lid'
+                UNION SELECT jid FROM contacts WHERE jid LIKE '%@lid'
+             ) x ON x.j = l.lid || '@lid'",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (lid, pn) in pairs.into_iter().chain(leftover) {
+        record_lid_mapping(conn, &lid, &pn)?;
+        changed += 1;
+    }
+    // Latest push name per sender (SQLite returns the bare columns of the max row).
+    let senders: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT sender_jid, sender_name, max(ts) FROM messages
+             WHERE from_me = 0 AND sender_jid IS NOT NULL AND sender_name IS NOT NULL AND trim(sender_name) != ''
+             GROUP BY sender_jid",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (jid, name) in senders {
+        let had: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM contacts WHERE jid = ?1 AND push_name IS NOT NULL AND push_name != '')",
+            params![canonical_jid(conn, &jid)?],
+            |r| r.get(0),
+        )?;
+        if !had {
+            let mut c = ContactUpdate::for_jid(&jid);
+            c.push_name = Some(name);
+            fill_contact_names(conn, &c)?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 fn contact_from_row(r: &Row<'_>) -> rusqlite::Result<ContactRow> {
@@ -753,16 +973,21 @@ fn contact_from_row(r: &Row<'_>) -> rusqlite::Result<ContactRow> {
         full_name: r.get(4)?,
         first_name: r.get(5)?,
         business_name: r.get(6)?,
+        username: r.get(7)?,
     })
 }
+
+const CONTACT_COLS: &str = "jid, phone, lid, push_name, full_name, first_name, business_name, username";
 
 pub fn get_contact(conn: &Connection, jid: &str) -> Result<Option<ContactRow>> {
     let jid = canonical_jid(conn, jid)?;
     let lid_user = jid.strip_suffix("@lid").unwrap_or("\u{0}").to_string();
     Ok(conn
         .query_row(
-            "SELECT jid, phone, lid, push_name, full_name, first_name, business_name FROM contacts
-             WHERE jid = ?1 OR lid = ?2 ORDER BY (jid = ?1) DESC LIMIT 1",
+            &format!(
+                "SELECT {CONTACT_COLS} FROM contacts
+             WHERE jid = ?1 OR lid = ?2 ORDER BY (jid = ?1) DESC LIMIT 1"
+            ),
             params![jid, lid_user],
             contact_from_row,
         )
@@ -777,13 +1002,13 @@ pub fn search_contacts(conn: &Connection, query: &str, limit: i64) -> Result<Vec
     } else {
         "\u{0}".to_string()
     };
-    let mut stmt = conn.prepare(
-        "SELECT jid, phone, lid, push_name, full_name, first_name, business_name FROM contacts
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {CONTACT_COLS} FROM contacts
          WHERE full_name LIKE ?1 ESCAPE '\\' OR first_name LIKE ?1 ESCAPE '\\'
             OR push_name LIKE ?1 ESCAPE '\\' OR business_name LIKE ?1 ESCAPE '\\'
-            OR phone LIKE ?2 OR jid LIKE ?2
-         ORDER BY (full_name IS NULL), full_name, push_name LIMIT ?3",
-    )?;
+            OR username LIKE ?1 ESCAPE '\\' OR phone LIKE ?2 OR jid LIKE ?2
+         ORDER BY (full_name IS NULL), full_name, push_name LIMIT ?3"
+    ))?;
     let rows = stmt
         .query_map(params![like, digits_like, limit], contact_from_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -794,14 +1019,25 @@ fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
-/// Chat summary: saved name, else the person's own WhatsApp (push) name taken
-/// from their messages; preview and direction from the latest stored message.
+/// Chat summary: saved name (or group subject), else the contact's address
+/// book / business / WhatsApp profile name or username (also when the chat is
+/// still keyed by a LID that a contact row knows), else the person's push name
+/// taken from their messages in this chat or any group; preview and direction
+/// from the latest stored message.
 const CHAT_SELECT: &str = "SELECT c.jid,
-        COALESCE(c.name, ct.full_name, ct.first_name, ct.business_name, ct.push_name,
-                 ctp.full_name, ctp.first_name, ctp.business_name, ctp.push_name,
+        COALESCE(NULLIF(c.name, ''), ct.full_name, ct.first_name, ct.business_name, ct.push_name, ct.username,
+                 ctp.full_name, ctp.first_name, ctp.business_name, ctp.push_name, ctp.username,
+                 CASE WHEN c.jid LIKE '%@lid' THEN (
+                     SELECT COALESCE(cl.full_name, cl.first_name, cl.business_name, cl.push_name, cl.username)
+                     FROM contacts cl WHERE cl.lid = substr(c.jid, 1, length(c.jid) - 4)
+                     ORDER BY (cl.full_name IS NULL), (cl.push_name IS NULL) LIMIT 1) END,
                  CASE WHEN c.is_group = 0 THEN (
                      SELECT s.sender_name FROM messages s
                      WHERE s.chat_jid = c.jid AND s.from_me = 0 AND s.sender_name IS NOT NULL AND s.sender_name != ''
+                     ORDER BY s.ts DESC LIMIT 1) END,
+                 CASE WHEN c.is_group = 0 THEN (
+                     SELECT s.sender_name FROM messages s
+                     WHERE s.sender_jid = c.jid AND s.from_me = 0 AND s.sender_name IS NOT NULL AND s.sender_name != ''
                      ORDER BY s.ts DESC LIMIT 1) END),
         c.is_group, c.pn_jid, c.last_message_at, c.last_message_preview, c.unread_count, c.archived,
         lm.kind, lm.text, lm.from_me, lm.deleted
@@ -849,6 +1085,8 @@ pub fn list_chats(
          WHERE (?1 IS NULL OR c.name LIKE ?1 ESCAPE '\\' OR ct.full_name LIKE ?1 ESCAPE '\\'
                 OR ct.push_name LIKE ?1 ESCAPE '\\' OR ctp.full_name LIKE ?1 ESCAPE '\\'
                 OR ctp.push_name LIKE ?1 ESCAPE '\\' OR c.jid LIKE ?1 ESCAPE '\\'
+                OR ct.business_name LIKE ?1 ESCAPE '\\' OR ctp.business_name LIKE ?1 ESCAPE '\\'
+                OR ct.username LIKE ?1 ESCAPE '\\' OR ctp.username LIKE ?1 ESCAPE '\\'
                 OR c.pn_jid LIKE ?1 ESCAPE '\\'
                 OR (c.is_group = 0 AND EXISTS (SELECT 1 FROM messages s WHERE s.chat_jid = c.jid
                     AND s.from_me = 0 AND s.sender_name LIKE ?1 ESCAPE '\\')))
@@ -1729,6 +1967,89 @@ mod tests {
             insert_message(c, &NewMessage { sender_name: Some("Someone".into()), ..msg("120363000000000005@g.us", "G", "x", 40, false) })?;
             assert_eq!(get_chat(c, "120363000000000005@g.us")?.unwrap().name, None);
             assert_eq!(unnamed_groups(c, 10)?, vec!["120363000000000005@g.us".to_string()]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn chat_names_come_from_every_known_source() {
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            // 1. Only outgoing messages, but the person spoke in a group.
+            insert_message(c, &msg("15553334444@s.whatsapp.net", "O1", "hi", 10, true))?;
+            insert_message(c, &NewMessage {
+                sender_jid: Some("15553334444@s.whatsapp.net".into()),
+                sender_name: Some("אלי".into()),
+                ..msg("120363000000000009@g.us", "G1", "hello all", 11, false)
+            })?;
+            assert_eq!(get_chat(c, "15553334444@s.whatsapp.net")?.unwrap().name.as_deref(), Some("אלי"));
+
+            // 2. A chat still keyed by LID, whose phone-number contact knows that LID.
+            insert_message(c, &NewMessage { sender_name: None, ..msg("777@lid", "L1", "yo", 12, false) })?;
+            assert_eq!(get_chat(c, "777@lid")?.unwrap().name, None);
+            upsert_contact(c, &ContactUpdate {
+                lid: Some("777".into()),
+                full_name: Some("Dana".into()),
+                ..ContactUpdate::for_jid("15556667777@s.whatsapp.net")
+            })?;
+            assert_eq!(get_chat(c, "777@lid")?.unwrap().name.as_deref(), Some("Dana"));
+
+            // 3. Username only.
+            insert_message(c, &NewMessage { sender_name: None, ..msg("888@lid", "U1", "x", 13, false) })?;
+            upsert_contact(c, &ContactUpdate { username: Some("noa.k".into()), ..ContactUpdate::for_jid("888@lid") })?;
+            assert_eq!(get_chat(c, "888@lid")?.unwrap().name.as_deref(), Some("noa.k"));
+            assert_eq!(list_chats(c, Some("noa"), false, false, true, 10, 0)?.len(), 1);
+            assert_eq!(search_contacts(c, "noa", 10)?[0].username.as_deref(), Some("noa.k"));
+
+            // Name hints only fill gaps; current names replace older ones.
+            let mut hint = ContactUpdate::for_jid("888@lid");
+            hint.username = Some("other".into());
+            hint.push_name = Some("Noa".into());
+            fill_contact_names(c, &hint)?;
+            let ct = get_contact(c, "888@lid")?.unwrap();
+            assert_eq!((ct.username.as_deref(), ct.push_name.as_deref()), (Some("noa.k"), Some("Noa")));
+            hint.push_name = Some("Old name".into());
+            fill_contact_names(c, &hint)?;
+            assert_eq!(get_contact(c, "888@lid")?.unwrap().push_name.as_deref(), Some("Noa"));
+            upsert_contact(c, &ContactUpdate { push_name: Some("Noa K".into()), ..ContactUpdate::for_jid("888@lid") })?;
+            assert_eq!(get_contact(c, "888@lid")?.unwrap().push_name.as_deref(), Some("Noa K"));
+            // Names follow a LID contact into its phone-number identity.
+            record_lid_mapping(c, "888", "15559990000")?;
+            let ct = get_contact(c, "15559990000@s.whatsapp.net")?.unwrap();
+            assert_eq!((ct.username.as_deref(), ct.lid.as_deref()), (Some("noa.k"), Some("888")));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn backfill_completes_names_from_stored_data() {
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            // Data as stored by earlier versions: a LID chat whose phone number
+            // only a contact row knows, and senders with no contact row.
+            insert_message(c, &NewMessage { sender_name: None, ..msg("777@lid", "L1", "yo", 12, false) })?;
+            c.execute(
+                "INSERT INTO contacts (jid, phone, lid, full_name, updated_at) VALUES ('15556667777@s.whatsapp.net', '15556667777', '777', 'Dana', 1)",
+                [],
+            )?;
+            insert_message(c, &NewMessage { sender_name: Some("Old".into()), ..msg("15551230000@s.whatsapp.net", "P1", "a", 5, false) })?;
+            insert_message(c, &NewMessage { sender_name: Some("Moshe".into()), ..msg("15551230000@s.whatsapp.net", "P2", "b", 6, false) })?;
+            insert_message(c, &NewMessage {
+                sender_jid: Some("15554440000@s.whatsapp.net".into()),
+                sender_name: Some("Rivka".into()),
+                ..msg("120363000000000009@g.us", "G1", "c", 7, false)
+            })?;
+            upsert_contact(c, &ContactUpdate { push_name: Some("Kept".into()), ..ContactUpdate::for_jid("15554440000@s.whatsapp.net") })?;
+
+            let n = backfill_names(c)?;
+            assert!(n >= 2, "{n}");
+            assert!(get_chat(c, "15556667777@s.whatsapp.net")?.is_some_and(|ch| ch.jid == "15556667777@s.whatsapp.net"
+                && ch.name.as_deref() == Some("Dana")), "LID chat merged into the named phone-number chat");
+            assert_eq!(get_contact(c, "15551230000@s.whatsapp.net")?.unwrap().push_name.as_deref(), Some("Moshe"), "latest name");
+            assert_eq!(get_contact(c, "15554440000@s.whatsapp.net")?.unwrap().push_name.as_deref(), Some("Kept"), "never overwrites");
+            assert_eq!(backfill_names(c)?, 0, "idempotent");
             Ok(())
         })
         .unwrap();
