@@ -1,7 +1,7 @@
 //! Admin dashboard (`/admin`): login with password + TOTP, WhatsApp accounts
-//! (add, pair, rename, remove), and per account: pairing/status, group-chat
-//! access switch, approvals for sends to new numbers, allowlist and audit log;
-//! connected OAuth clients and the accounts each may use.
+//! (add, pair, rename, remove), and per account: pairing/status, per-group
+//! access levels, excluded chats, approvals for sends to new numbers,
+//! allowlist and audit log; connected OAuth clients and the accounts each may use.
 //!
 //! Per-account pages act on the account selected with the account bar (a
 //! `wamcp_account` cookie; any admin GET URL also accepts `?account=<id>`).
@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Extension, Form, Path, Request, State};
+use axum::extract::{Extension, Form, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::middleware::{self, Next};
@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::accounts;
+use crate::access::{self, GroupLevel};
 use crate::app::{Account, App, SharedApp};
 use crate::crypto::{self, token_hash};
 use crate::db::{self, now};
@@ -49,7 +50,9 @@ pub fn routes() -> Router<SharedApp> {
         .route("/admin/pair/code", post(pair_code))
         .route("/admin/reconnect", post(reconnect))
         .route("/admin/unlink", post(unlink))
-        .route("/admin/groups", post(set_groups))
+        .route("/admin/groups", get(groups_page).post(set_group_level))
+        .route("/admin/exclusions", get(exclusions_page).post(exclusion_add))
+        .route("/admin/exclusions/remove", post(exclusion_remove))
         .route("/admin/approvals", get(approvals))
         .route("/admin/approvals/{id}/{decision}", post(decide))
         .route("/admin/allowlist", get(allowlist).post(allowlist_add))
@@ -169,7 +172,7 @@ fn no_account() -> Response {
 
 fn nav(csrf: &str) -> String {
     format!(
-        r#"<nav class=card><a href="/admin">Status</a><a href="/admin/accounts">Accounts</a><a href="/admin/approvals">Approvals</a><a href="/admin/allowlist">Allowlist</a><a href="/admin/audit">Audit log</a><a href="/admin/clients">Connected apps</a>
+        r#"<nav class=card><a href="/admin">Status</a><a href="/admin/accounts">Accounts</a><a href="/admin/groups">Groups</a><a href="/admin/exclusions">Exclusions</a><a href="/admin/approvals">Approvals</a><a href="/admin/allowlist">Allowlist</a><a href="/admin/audit">Audit log</a><a href="/admin/clients">Connected apps</a>
 <form class=inline method=post action="/admin/logout"><input type=hidden name=csrf value="{csrf}"><button class=secondary>Sign out</button></form></nav>"#
     )
 }
@@ -292,13 +295,13 @@ async fn dashboard(State(app): State<SharedApp>, headers: HeaderMap) -> Response
         return no_account();
     };
     let s = acct.wa.status();
-    let cfg = app.cfg.clone();
-    let (stats, groups_on, pending) = match acct
+    let (stats, groups, excluded, pending) = match acct
         .db
         .call(move |c| {
             Ok((
                 db::stats(c)?,
-                policy::groups_enabled_sync(c, &cfg)?,
+                access::list_groups(c, None)?,
+                access::list_exclusions(c)?.len(),
                 db::list_pending(c, true, 100)?.len(),
             ))
         })
@@ -339,16 +342,16 @@ async fn dashboard(State(app): State<SharedApp>, headers: HeaderMap) -> Response
         );
     }
     body.push_str("</div>");
+    let read = groups.iter().filter(|g| g.level == GroupLevel::Read).count();
+    let read_write = groups.iter().filter(|g| g.level == GroupLevel::ReadWrite).count();
     let _ = write!(
         body,
         r#"<div class=card><h2>Group chats</h2>
-<p>Claude's access to group chats is <b class="{cls}">{state}</b>. When off, group chats are hidden from listing and search and cannot be read, messaged or marked read (they are still recorded).</p>
-<form method=post action="/admin/groups"><input type=hidden name=csrf value="{csrf}"><input type=hidden name=enabled value="{next}"><button class="{btn}">{label}</button></form></div>"#,
-        cls = if groups_on { "ok" } else { "err" },
-        state = if groups_on { "ON" } else { "OFF" },
-        next = if groups_on { "0" } else { "1" },
-        btn = if groups_on { "danger" } else { "" },
-        label = if groups_on { "Turn group access off" } else { "Turn group access on" },
+<p>Claude sees only the groups you share: <b>{shared}</b> of {total} groups ({read} read only, {read_write} read &amp; write). All other groups are hidden from listing, search and reading, and cannot be messaged (they are still recorded).</p>
+<p>{excluded} chat(s) are <a href="/admin/exclusions">excluded</a> entirely (never stored, shown or messaged).</p>
+<div class=row><a href="/admin/groups"><button type=button>Choose groups</button></a></div></div>"#,
+        shared = read + read_write,
+        total = groups.len(),
     );
     let _ = write!(
         body,
@@ -438,26 +441,206 @@ async fn unlink(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<
 }
 
 #[derive(Deserialize)]
-struct GroupsForm {
-    csrf: String,
-    enabled: String,
+struct GroupsQuery {
+    q: Option<String>,
 }
 
-async fn set_groups(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<GroupsForm>) -> Response {
-    let Some(acct) = selected_account(&app, &headers) else {
-        return no_account();
+fn level_select(current: GroupLevel) -> String {
+    let mut out = String::from("<select name=level style=\"display:inline;width:auto;margin:0\">");
+    for l in [GroupLevel::None, GroupLevel::Read, GroupLevel::ReadWrite] {
+        let _ = write!(
+            out,
+            "<option value=\"{}\"{}>{}</option>",
+            l.as_str(),
+            if l == current { " selected" } else { "" },
+            l.label()
+        );
+    }
+    out.push_str("</select>");
+    out
+}
+
+async fn groups_page(State(app): State<SharedApp>, headers: HeaderMap, Query(q): Query<GroupsQuery>) -> Response {
+    let Some(sess) = session(&app, &headers).await else {
+        return Redirect::to("/admin").into_response();
     };
+    let csrf = esc(&sess.csrf);
+    let query = q.q.unwrap_or_default();
+    let mut body = nav(&csrf);
+    let _ = write!(
+        body,
+        r#"<div class=card><h1>Groups</h1><p class=muted>Every group starts with <b>No access</b>: Claude cannot see it at all. <b>Read only</b> lets Claude list, search and read the group and its media. <b>Read &amp; write</b> also lets it send messages, files and reactions there (still subject to rate limits and the audit log). Changes apply immediately and are audited.</p>
+<form method=get action="/admin/groups" class=row><input name=q value="{q}" placeholder="Search by group name or JID" style="flex:1;margin:0"><button class=secondary>Search</button></form></div>"#,
+        q = esc(&query),
+    );
+    for acct in app.all_accounts() {
+        let filter = Some(query.clone()).filter(|q| !q.trim().is_empty());
+        let groups = acct.db.call(move |c| access::list_groups(c, filter.as_deref())).await.unwrap_or_default();
+        let _ = write!(
+            body,
+            "<div class=card><h2>{}</h2><table><tr><th>Group</th><th>Members</th><th>Last activity</th><th>Claude's access</th></tr>",
+            esc(&acct.display())
+        );
+        if groups.is_empty() {
+            body.push_str("<tr><td colspan=4>No groups found.</td></tr>");
+        }
+        for g in groups {
+            let _ = write!(
+                body,
+                r#"<tr><td>{name}<br><code>{jid}</code></td><td>{members}</td><td>{last}</td><td><form method=post action="/admin/groups" class=inline><input type=hidden name=csrf value="{csrf}"><input type=hidden name=account value="{account}"><input type=hidden name=jid value="{jid}"><input type=hidden name=q value="{q}">{select} <button class=secondary>Save</button></form></td></tr>"#,
+                name = esc(g.name.as_deref().unwrap_or("(name not known yet)")),
+                jid = esc(&g.jid),
+                members = g.participants.map(|n| n.to_string()).unwrap_or_else(|| "—".into()),
+                last = g.last_message_at.map(fmt_ts).unwrap_or_else(|| "—".into()),
+                account = esc(&acct.id),
+                q = esc(&query),
+                select = level_select(g.level),
+            );
+        }
+        body.push_str("</table></div>");
+    }
+    page("Groups", &body, None)
+}
+
+#[derive(Deserialize)]
+struct GroupLevelForm {
+    csrf: String,
+    account: Option<String>,
+    jid: String,
+    level: String,
+    q: Option<String>,
+}
+
+/// The account a form acts on: its explicit `account` field, otherwise the
+/// account selected in the dashboard's account bar.
+fn form_account(app: &App, headers: &HeaderMap, id: Option<&str>) -> Option<std::sync::Arc<Account>> {
+    match id.filter(|s| !s.is_empty()) {
+        Some(id) => app.account_by_id(id),
+        None => selected_account(app, headers),
+    }
+}
+
+async fn set_group_level(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<GroupLevelForm>) -> Response {
     if let Err(r) = authorized(&app, &headers, &f.csrf).await {
         return r;
     }
-    let enabled = f.enabled == "1";
-    match acct
-        .db
-        .call(move |c| policy::set_groups_enabled_sync(c, enabled, "admin"))
-        .await
-    {
-        Ok(()) => Redirect::to("/admin").into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    let Some(acct) = form_account(&app, &headers, f.account.as_deref()) else {
+        return no_account();
+    };
+    let level = match GroupLevel::parse(&f.level) {
+        Ok(l) => l,
+        Err(e) => return message_page(&f.csrf, "Groups", &e.to_string(), false),
+    };
+    let jid = match ident::normalize_recipient(&f.jid) {
+        Ok(j) => j,
+        Err(e) => return message_page(&f.csrf, "Groups", &e.to_string(), false),
+    };
+    match acct.db.call(move |c| access::set_group_level(c, &jid, level, "admin")).await {
+        Ok(_) => {
+            let q = f.q.unwrap_or_default();
+            let back = if q.is_empty() {
+                "/admin/groups".to_string()
+            } else {
+                format!("/admin/groups?q={}", url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>())
+            };
+            Redirect::to(&back).into_response()
+        }
+        Err(e) => message_page(&f.csrf, "Groups", &e.to_string(), false),
+    }
+}
+
+async fn exclusions_page(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
+    let Some(sess) = session(&app, &headers).await else {
+        return Redirect::to("/admin").into_response();
+    };
+    let csrf = esc(&sess.csrf);
+    let mut body = nav(&csrf);
+    body.push_str(r#"<div class=card><h1>Excluded chats</h1><p class=muted>An excluded chat (a person or a group) is <b>never stored</b>: its messages, media, contact and chat names are dropped as they arrive (live, offline and history sync), it never appears in anything Claude sees, and it cannot be messaged. Excluding a chat <b>permanently deletes</b> what was already stored for it (messages, search index, media files, pending sends). Removing an exclusion only affects new messages.</p></div>"#);
+    for acct in app.all_accounts() {
+        let rows = acct.db.call(|c| access::list_exclusions(c)).await.unwrap_or_default();
+        let account = esc(&acct.id);
+        let _ = write!(
+            body,
+            r#"<div class=card><h2>{name}</h2>
+<form method=post action="/admin/exclusions"><input type=hidden name=csrf value="{csrf}"><input type=hidden name=account value="{account}">
+<label>Phone number or JID (person or group)<input name=chat placeholder="+972501234567 or 1203...@g.us" required></label><label>Note (only shown here)<input name=note></label>
+<label class=muted><input type=checkbox name=confirm value=1 style="display:inline;width:auto" required> I understand that everything stored for this chat is deleted permanently</label><button class=danger>Exclude</button></form>
+<table><tr><th>Chat</th><th>Note</th><th>Excluded</th><th></th></tr>"#,
+            name = esc(&acct.display()),
+        );
+        for r in rows {
+            let _ = write!(
+                body,
+                r#"<tr><td><code>{jid}</code></td><td>{note}</td><td>{at} by {by}</td><td><form method=post action="/admin/exclusions/remove"><input type=hidden name=csrf value="{csrf}"><input type=hidden name=account value="{account}"><input type=hidden name=chat value="{jid}"><button class=secondary>Remove exclusion</button></form></td></tr>"#,
+                jid = esc(&r.jid),
+                note = esc(r.note.as_deref().unwrap_or("")),
+                at = fmt_ts(r.added_at),
+                by = esc(&r.added_by),
+            );
+        }
+        body.push_str("</table></div>");
+    }
+    page("Exclusions", &body, None)
+}
+
+#[derive(Deserialize)]
+struct ExclusionForm {
+    csrf: String,
+    account: Option<String>,
+    chat: String,
+    note: Option<String>,
+    confirm: Option<String>,
+}
+
+async fn exclusion_add(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<ExclusionForm>) -> Response {
+    if let Err(r) = authorized(&app, &headers, &f.csrf).await {
+        return r;
+    }
+    let Some(acct) = form_account(&app, &headers, f.account.as_deref()) else {
+        return no_account();
+    };
+    if f.confirm.as_deref() != Some("1") {
+        return message_page(&f.csrf, "Exclusions", "Tick the confirmation box: excluding deletes stored data.", false);
+    }
+    let jid = match ident::normalize_recipient(&f.chat) {
+        Ok(j) => j,
+        Err(e) => return message_page(&f.csrf, "Exclusions", &e.to_string(), false),
+    };
+    let note = f.note.filter(|n| !n.trim().is_empty());
+    let j = jid.clone();
+    let result = acct.db.call(move |c| access::exclude_chat(c, &j, note.as_deref(), "admin")).await;
+    match result {
+        Ok(r) => {
+            let media = acct.media.clone();
+            let files = acct.db.call(move |c| access::sweep_trash(c, &media)).await.unwrap_or(0);
+            message_page(
+                &f.csrf,
+                "Exclusions",
+                &format!(
+                    "{jid} is excluded. Deleted {} messages, {} chat entries, {} contacts and {} files; cancelled {} pending approvals and {} unconfirmed sends.",
+                    r.messages, r.chats, r.contacts, files, r.pending_sends, r.staged_sends
+                ),
+                true,
+            )
+        }
+        Err(e) => message_page(&f.csrf, "Exclusions", &e.to_string(), false),
+    }
+}
+
+async fn exclusion_remove(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<ExclusionForm>) -> Response {
+    if let Err(r) = authorized(&app, &headers, &f.csrf).await {
+        return r;
+    }
+    let Some(acct) = form_account(&app, &headers, f.account.as_deref()) else {
+        return no_account();
+    };
+    let jid = match ident::normalize_recipient(&f.chat) {
+        Ok(j) => j,
+        Err(e) => return message_page(&f.csrf, "Exclusions", &e.to_string(), false),
+    };
+    match acct.db.call(move |c| access::include_chat(c, &jid, "admin")).await {
+        Ok(_) => Redirect::to("/admin/exclusions").into_response(),
+        Err(e) => message_page(&f.csrf, "Exclusions", &e.to_string(), false),
     }
 }
 

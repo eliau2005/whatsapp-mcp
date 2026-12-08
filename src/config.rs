@@ -107,13 +107,25 @@ pub struct PolicyConfig {
     pub approval_ttl_secs: u64,
     /// Allow `send_file` to fetch from private/loopback addresses (SSRF risk; off).
     pub allow_private_url_fetch: bool,
-    /// Initial state of Claude's access to group chats. Can be switched at runtime
-    /// from the admin dashboard or `whatsapp-mcp groups on|off` (that choice is
-    /// persisted and overrides this value).
-    pub groups_enabled: bool,
+    /// DEPRECATED and ignored (a warning is logged if set). Group access is now
+    /// chosen per group (none / read / read_write) in the dashboard or with
+    /// `whatsapp-mcp groups set`; every group starts with no access.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups_enabled: Option<bool>,
     /// Expose the `mark_read` tool (sends read receipts / blue ticks). Off by
     /// default: Claude reading a chat never marks it as read.
     pub allow_mark_read: bool,
+    /// Replace Israeli ID numbers (Teudat Zehut) in message content returned to
+    /// Claude with `[ID redacted]`.
+    pub redact_ids: bool,
+    /// Replace phone numbers inside message content returned to Claude with
+    /// `[phone redacted]` (chat/contact JIDs and `phone=` fields are kept).
+    pub redact_phone_numbers: bool,
+    /// Two-step sending: Claude must call `prepare_send` (preview + token) and
+    /// then `confirm_send`; `send_message` / `send_file` are not offered.
+    pub require_send_confirmation: bool,
+    /// Validity of a `prepare_send` token.
+    pub send_confirmation_ttl_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,8 +233,12 @@ impl Default for PolicyConfig {
             allowlist: Vec::new(),
             approval_ttl_secs: 24 * 3600,
             allow_private_url_fetch: false,
-            groups_enabled: true,
+            groups_enabled: None,
             allow_mark_read: false,
+            redact_ids: true,
+            redact_phone_numbers: true,
+            require_send_confirmation: true,
+            send_confirmation_ttl_secs: 600,
         }
     }
 }
@@ -352,6 +368,9 @@ impl Config {
         {
             bail!("rate limits must be greater than zero");
         }
+        if self.policy.send_confirmation_ttl_secs == 0 || self.policy.send_confirmation_ttl_secs > 24 * 3600 {
+            bail!("policy.send_confirmation_ttl_secs must be between 1 and 86400");
+        }
         if self.media.download_concurrency == 0 {
             bail!("media.download_concurrency must be greater than zero");
         }
@@ -480,8 +499,18 @@ mod tests {
             .extract()
             .unwrap();
         assert_eq!(c.server.public_url, "https://wa.example.com");
-        assert!(c.policy.groups_enabled);
+        assert_eq!(c.policy.groups_enabled, None);
+        assert!(c.policy.redact_ids && c.policy.redact_phone_numbers && c.policy.require_send_confirmation);
         c.validate_for_serve().unwrap();
+    }
+
+    #[test]
+    fn legacy_groups_switch_still_parses() {
+        let c: Config = Figment::from(Serialized::defaults(Config::default()))
+            .merge(Toml::string("[policy]\ngroups_enabled = true\n"))
+            .extract()
+            .unwrap();
+        assert_eq!(c.policy.groups_enabled, Some(true));
     }
 
     #[test]

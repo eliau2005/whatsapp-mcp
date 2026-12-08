@@ -106,6 +106,10 @@ impl App {
         started_at: i64,
     ) -> Self {
         let (http_limiter, auth_ip_limiter, auth_global_limiter) = Self::limiters(&cfg);
+        crate::redact::configure(crate::redact::Options {
+            ids: cfg.policy.redact_ids,
+            phones: cfg.policy.redact_phone_numbers,
+        });
         Self {
             cfg,
             server_db,

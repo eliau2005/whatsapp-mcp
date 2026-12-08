@@ -452,6 +452,9 @@ impl Starter {
         restrict_dir(&dir);
         let db = Db::open(&dir.join(MESSAGES_DB), &keys.messages_db)
             .with_context(|| format!("opening the database of account '{}'", row.label))?;
+        // The old global group switch is replaced by per-group access levels.
+        let legacy_groups = self.cfg.policy.groups_enabled;
+        db.with(|c| crate::access::retire_legacy_group_switch(c, legacy_groups))?;
         let session_db = crate::wa::open_session_db(&dir.join(SESSION_DB), &keys.session_db).await?;
         let media = Arc::new(
             MediaStore::new(&dir, keys.media.clone(), self.keys.url_signing.clone(), self.cfg.server.public_url.clone())?

@@ -18,8 +18,11 @@ read, search and send messages on **your own WhatsApp account**, built in Rust a
   `claude.com` callbacks are accepted, and the consent screen requires **password + TOTP**.
 - **Safety**: WhatsApp content is returned explicitly marked as **untrusted**. Sending to a number that
   never appeared in your history needs an **allowlist entry or your explicit approval**. Outgoing
-  messages are rate limited and **every attempt is audited**. Access to **group chats can be switched
-  on/off** at any time.
+  messages are rate limited and **every attempt is audited**.
+- **Privacy**: **group chats are private by default**: Claude sees only the groups you share, each
+  read-only or read & write. Chats you **exclude** are never stored at all. **ID numbers and phone
+  numbers** inside message content are **redacted** before Claude sees them. Sending is **two-step**
+  by default (preview + explicit confirmation).
 - **Operations**: automatic reconnect with exponential backoff, `/health` endpoint, webhook on
   disconnect / re-pairing, and an encrypted `backup` command.
 
@@ -106,8 +109,10 @@ Run it as an unprivileged user (e.g. a systemd unit with `User=whatsapp-mcp`, `D
 | `read_chat` | Messages of one chat (oldest first), paging with `before` / `after`. |
 | `search_messages` | FTS5 full-text search (diacritics-insensitive, `prefix*`), optionally per chat and time range. |
 | `search_contacts` | Contacts and chats by name or phone number. Returns JIDs for the other tools. |
-| `send_message` | Send text, optionally as a reply to a message. |
-| `send_file` | Send an image / video / audio / document given as **base64** or a **URL**. URL fetching is SSRF-protected. |
+| `prepare_send` | Step 1 of sending: checks the policy and **stages** a text or a file (base64 or URL, SSRF-protected) without sending it. Returns a preview (recipient name + number/JID, the full text or file details, the message being replied to) and a single-use `confirm_token` (valid `policy.send_confirmation_ttl_secs`, default 10 min, bound to the Claude connection and the account). |
+| `confirm_send` | Step 2: sends **exactly** the staged payload (only the token is accepted; nothing can be changed). Marked destructive / open-world so Claude clients ask you first. Single use; refused for another connection, another account or after expiry. |
+| `send_message` | Send text directly, optionally as a reply. **Only offered when `policy.require_send_confirmation = false`.** |
+| `send_file` | Send an image / video / audio / document directly. **Only offered when `policy.require_send_confirmation = false`.** |
 | `download_media` | **Images** come back directly as image content. Other files come back as a **signed URL** valid for `media.signed_url_ttl_secs` (default 5 min). |
 | `list_accounts` | The WhatsApp accounts this connection may use (name, phone number, state). |
 | `mark_read` | Send read receipts for specific messages or everything unread in a chat. **Disabled by default** (`policy.allow_mark_read`): the tool isn't offered to Claude unless you enable it, so reading chats through Claude never turns your blue ticks on. |
@@ -151,6 +156,35 @@ messages), as do contact sync actions and live messages.
 
 ## Security model
 
+**What Claude can see.**
+
+- **Groups are private by default.** Every group has an access level: **No access** (default; the
+  group does not exist for Claude), **Read only** (listed, searchable, readable, media downloadable)
+  or **Read & write** (also sending, reactions, scheduled messages and read receipts). Choose them per
+  account under **/admin/groups** (search by name; shows members and last activity) or with
+  `whatsapp-mcp groups list` / `whatsapp-mcp groups set <group JID or name> none|read|read_write`.
+  Every change is audited. Group messages are still recorded, so sharing a group later gives access
+  to its history. Claude is told only that a chat "is not shared", never anything about its content.
+- **Excluded chats** (a person or a group, by number or JID) are **never stored**: messages, media,
+  contact and chat names are dropped on arrival (live, offline delivery, history sync and your own
+  sent messages, including traffic addressed by LID). Excluding a chat **permanently deletes** what
+  was already stored for it (messages and their full-text index entries, media files, pending
+  approvals and unconfirmed sends). Excluded chats never appear in any tool output and cannot be
+  messaged. Manage them under **/admin/exclusions** or with `whatsapp-mcp exclude add|remove|list`;
+  changes are audited. A person you exclude can still appear as a sender inside a group you shared.
+- **Redaction.** In all message content returned to Claude (bodies, captions, previews, names, file
+  names, quoted excerpts, transcripts, summaries) Israeli ID numbers (Teudat Zehut: 9 digits with a
+  valid check digit, also with spaces or dashes) become `[ID redacted]` and phone numbers (Israeli
+  mobile / landline formats such as `050-1234567`, `03-1234567`, `+972 50 …`, `972…`, and `+`-prefixed
+  international numbers) become `[phone redacted]`. Dates, times, amounts, order and tracking
+  numbers are left alone. The structured fields Claude needs to address chats (`jid=`, `phone=` of
+  chats and contacts) are not redacted. Switch with `policy.redact_ids` /
+  `policy.redact_phone_numbers` (both on by default).
+
+> **Upgrading from the on/off group switch:** `policy.groups_enabled` and the dashboard / CLI
+> `groups on|off` switch are gone. **After upgrading, Claude has no access to any group** until you
+> select groups explicitly (the old setting is ignored, with a warning in the log).
+
 **Prompt injection.** Anything a third party can write (message text, captions, contact and group
 names, file names) is returned inside `<untrusted_whatsapp_content>` blocks after a security notice,
 and the server instructions tell Claude to treat it as data. Text that tries to close or forge those
@@ -161,11 +195,12 @@ blocks is neutralised. The server also limits what injected text could achieve:
   **/admin/approvals**, you get a webhook notification, and it is sent only after you click
   *Approve*. Manage the allowlist in the dashboard, `policy.allowlist`, or
   `whatsapp-mcp allowlist add +15551234567`.
-- **Group chat switch.** Turn Claude's access to groups off in the dashboard (*Group chats* card) or
-  with `whatsapp-mcp groups off`. While off, group chats are hidden from `list_chats`,
-  `search_messages` and `search_contacts`, and `read_chat`, `send_*`, `download_media`, `mark_read`
-  and media links refuse group chats. Group messages are still recorded, so turning it back on
-  (`groups on`) restores full access. The initial state comes from `policy.groups_enabled`.
+- **Two-step sending** (`policy.require_send_confirmation`, on by default): Claude can only
+  `prepare_send` (a preview and a token) and then `confirm_send` that exact payload, which clients
+  show as a destructive action needing your OK. Both steps are audited (prepared, confirmed, expired,
+  wrong connection / account). With the setting off, `send_message` / `send_file` work directly.
+- **Group levels and exclusions** apply to every send: unshared or read-only groups and excluded
+  chats are refused (and audited) at the single send path, including approvals decided later.
 - **Rate limits.** Global per-minute / per-hour limits and a per-chat limit apply to outgoing messages.
 - **Audit log.** Every outgoing attempt is recorded in the encrypted database (see **/admin/audit**) and
   the `audit` log target: sent, pending approval, blocked, rate limited or failed, with the OAuth
@@ -212,8 +247,9 @@ sandboxing CSP, and never render active content (HTML/SVG) on the server's origi
   all encrypted media, encrypted again as a whole. Restoring needs the same `db_key` (and the
   passphrase, if one was used). Backups made by single-account versions still restore (they are
   migrated into account *main* on the next start).
-- **Status**: `whatsapp-mcp status [--account work]`, `whatsapp-mcp groups status --account work`,
-  `whatsapp-mcp allowlist list --account work` (`--account` is only needed with several accounts).
+- **Status**: `whatsapp-mcp status [--account work]`, `whatsapp-mcp groups list --account work`,
+  `whatsapp-mcp exclude list --account work`, `whatsapp-mcp allowlist list --account work`
+  (`--account` is only needed with several accounts).
 - **One instance only**: the data directory is locked. Two clients on one WhatsApp session would keep
   kicking each other off.
 
@@ -243,5 +279,6 @@ RUST_LOG=debug,whatsapp_rust=info cargo run -- serve
 Code map: `accounts.rs` (account registry, grants, storage layout and migration, runtimes),
 `app.rs` (server state; `accounts_for_client` is the single authorization point for account data),
 `wa/` (WhatsApp manager, event → storage), `db.rs` (SQLCipher + FTS5), `mcp.rs` (tools),
-`oauth.rs`, `admin.rs`, `policy.rs` (send policy, approvals, rate limits, audit, SSRF-safe fetch),
-`untrusted.rs`, `crypto.rs`, `media.rs`, `backup.rs`, `control.rs` (loopback API for the CLI).
+`oauth.rs`, `admin.rs`, `policy.rs` (send policy, two-step sends, approvals, rate limits, audit,
+SSRF-safe fetch), `access.rs` (group levels, exclusions), `untrusted.rs` + `redact.rs` (untrusted
+wrapping, redaction), `crypto.rs`, `media.rs`, `backup.rs`, `control.rs` (loopback API for the CLI).

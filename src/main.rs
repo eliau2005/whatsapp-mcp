@@ -1,5 +1,6 @@
 //! whatsapp-mcp: a self-hosted WhatsApp MCP server for Claude.
 
+mod access;
 mod accounts;
 mod admin;
 mod app;
@@ -14,6 +15,7 @@ mod media;
 mod oauth;
 mod policy;
 mod ratelimit;
+mod redact;
 mod untrusted;
 mod wa;
 mod web;
@@ -69,12 +71,20 @@ enum Command {
         #[arg(long)]
         account: Option<String>,
     },
-    /// Switch Claude's access to group chats on or off, or show it.
+    /// Choose which group chats Claude may see: none (default), read or read_write.
     Groups {
-        #[arg(value_parser = ["on", "off", "status"])]
-        state: String,
+        #[command(subcommand)]
+        action: GroupsCmd,
         /// Account (name, id or phone number); needed when there are several.
-        #[arg(long)]
+        #[arg(long, global = true)]
+        account: Option<String>,
+    },
+    /// Chats Claude must never see: never stored, shown or messaged.
+    Exclude {
+        #[command(subcommand)]
+        action: ExcludeCmd,
+        /// Account (name, id or phone number); needed when there are several.
+        #[arg(long, global = true)]
         account: Option<String>,
     },
     /// Manage numbers that may be messaged without prior history.
@@ -121,6 +131,39 @@ enum AllowlistCmd {
 }
 
 #[derive(Subcommand)]
+enum GroupsCmd {
+    /// List known groups with their access level (optionally filtered by name).
+    List {
+        /// Only groups whose name or JID contains this text.
+        filter: Option<String>,
+    },
+    /// Set a group's access level.
+    Set {
+        /// Group JID (`...@g.us`) or its exact / unique name.
+        group: String,
+        #[arg(value_parser = ["none", "read", "read_write"])]
+        level: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExcludeCmd {
+    /// Exclude a chat and permanently delete everything stored for it.
+    Add {
+        /// Phone number (with country code) or JID (person or group).
+        chat: String,
+        #[arg(long)]
+        note: Option<String>,
+        /// Do not ask for confirmation.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Stop excluding a chat (deleted data does not come back).
+    Remove { chat: String },
+    List,
+}
+
+#[derive(Subcommand)]
 enum BackupCmd {
     /// Write an encrypted backup (safe while the server runs).
     Create {
@@ -160,7 +203,8 @@ fn main() -> Result<()> {
             Command::Serve => serve(config).await,
             Command::Pair { phone, account, new_account } => pair(config, phone, account, new_account).await,
             Command::Status { account } => status(config, account).await,
-            Command::Groups { state, account } => groups(config, &state, account.as_deref()),
+            Command::Groups { action, account } => groups(config, action, account.as_deref()),
+            Command::Exclude { action, account } => exclude(config, action, account.as_deref()),
             Command::Allowlist { action, account } => allowlist(config, action, account.as_deref()),
             Command::Backup { action } => backup_cmd(config, action),
             Command::Healthcheck { require_connected } => healthcheck(config, require_connected).await,
@@ -549,18 +593,91 @@ async fn status(config: Config, account: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn groups(config: Config, state: &str, account: Option<&str>) -> Result<()> {
+fn groups(config: Config, action: GroupsCmd, account: Option<&str>) -> Result<()> {
     let secrets = config.secrets()?;
     let keys = Keys::derive(&secrets.db_key);
     let (row, db) = open_account_cli(&config, &keys, account)?;
     db.with(|c| {
-        if state != "status" {
-            policy::set_groups_enabled_sync(c, state == "on", "cli")?;
+        access::retire_legacy_group_switch(c, config.policy.groups_enabled)?;
+        match action {
+            GroupsCmd::List { filter } => {
+                let groups = access::list_groups(c, filter.as_deref())?;
+                if groups.is_empty() {
+                    println!("No groups known yet.");
+                }
+                for g in groups {
+                    println!(
+                        "{:<10}  {:<40}  {:>7}  {:<20}  {}",
+                        g.level.as_str(),
+                        g.jid,
+                        g.participants.map(|n| format!("{n} ppl")).unwrap_or_default(),
+                        g.last_message_at.map(mcp::fmt_ts).unwrap_or_default(),
+                        g.name.unwrap_or_default()
+                    );
+                }
+            }
+            GroupsCmd::Set { group, level } => {
+                let jid = access::resolve_group(c, &group)?;
+                let level = access::GroupLevel::parse(&level)?;
+                let previous = access::set_group_level(c, &jid, level, "cli")?;
+                println!("{jid}: {previous} -> {level}");
+            }
         }
-        let on = policy::groups_enabled_sync(c, &config)?;
-        println!("Group chat access ({}): {}", row.label, if on { "ON" } else { "OFF" });
+        println!("(account: {})", row.label);
         Ok(())
     })
+}
+
+fn exclude(config: Config, action: ExcludeCmd, account: Option<&str>) -> Result<()> {
+    let secrets = config.secrets()?;
+    let keys = Keys::derive(&secrets.db_key);
+    let dir = data_dir(&config)?;
+    let (row, db) = open_account_cli(&config, &keys, account)?;
+    let account_keys = keys.account(&row.id, row.key_scheme);
+    match action {
+        ExcludeCmd::Add { chat, note, yes } => {
+            let jid = ident::normalize_recipient(&chat)?;
+            if !yes {
+                if !std::io::stdin().is_terminal() {
+                    bail!("excluding deletes stored data for {jid}; pass --yes to confirm");
+                }
+                print!("Exclude {jid} and permanently delete its stored messages and media? [y/N] ");
+                std::io::stdout().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                    println!("Cancelled.");
+                    return Ok(());
+                }
+            }
+            let media = media::MediaStore::new(
+                &accounts::account_dir(&dir, &row.id),
+                account_keys.media.clone(),
+                keys.url_signing.clone(),
+                String::new(),
+            )?;
+            let report = db.with(|c| access::exclude_chat(c, &jid, note.as_deref(), "cli"))?;
+            let files = db.with(|c| access::sweep_trash(c, &media))?;
+            println!(
+                "Excluded {jid}. Deleted {} messages, {} chat entries, {} contacts, {} files; cancelled {} pending approvals and {} unconfirmed sends.",
+                report.messages, report.chats, report.contacts, files, report.pending_sends, report.staged_sends
+            );
+        }
+        ExcludeCmd::Remove { chat } => {
+            let jid = ident::normalize_recipient(&chat)?;
+            if db.with(|c| access::include_chat(c, &jid, "cli"))? {
+                println!("{jid} is no longer excluded (new messages will be stored again).");
+            } else {
+                println!("{jid} was not excluded.");
+            }
+        }
+        ExcludeCmd::List => {
+            for e in db.with(|c| access::list_exclusions(c))? {
+                println!("{}\t{}\t{}", e.jid, mcp::fmt_ts(e.added_at), e.note.unwrap_or_default());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn allowlist(config: Config, action: AllowlistCmd, account: Option<&str>) -> Result<()> {

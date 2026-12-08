@@ -208,8 +208,9 @@ async fn media(
     let Ok((Some(path), mime, name, kind, chat)) = row else {
         return (StatusCode::NOT_FOUND, "not found\n").into_response();
     };
-    if crate::ident::is_group(&chat) && !crate::policy::groups_enabled(&acct.db, &app.cfg).await {
-        return (StatusCode::FORBIDDEN, "access to group chats is switched off\n").into_response();
+    // Access is checked when the link is used, not only when it was issued.
+    if crate::access::check_db(&acct.db, &chat, crate::access::Need::Read).await.is_some() {
+        return (StatusCode::FORBIDDEN, "this chat is not shared\n").into_response();
     }
     let data = match acct.media.get(&path).await {
         Ok(d) => d,
