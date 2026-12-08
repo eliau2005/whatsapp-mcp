@@ -9,6 +9,7 @@ mod config;
 mod control;
 mod crypto;
 mod db;
+mod hebrew;
 mod ident;
 mod insights;
 mod mcp;

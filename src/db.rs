@@ -452,6 +452,40 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX messages_quoted_sender ON messages(quoted_sender_jid) WHERE quoted_sender_jid IS NOT NULL;
     CREATE INDEX reactions_reactor ON reactions(reactor_jid);
     "#,
+    r#"
+    -- hebrew prefix search
+    -- Hebrew words carry prefix letters (ו ה ב כ ל מ ש): index each word also
+    -- without them (wa_stems, see hebrew.rs) so "צירים" finds "לצירים".
+    -- `search_stems` stays NULL in `messages`: it only exists so the external
+    -- content table has every indexed column. The index is filled by the
+    -- triggers, never by 'rebuild' (that would drop the stems).
+    ALTER TABLE messages ADD COLUMN search_stems TEXT;
+    DROP TRIGGER messages_ai;
+    DROP TRIGGER messages_ad;
+    DROP TRIGGER messages_au;
+    DROP TABLE messages_fts;
+    CREATE VIRTUAL TABLE messages_fts USING fts5(
+        text, sender_name, transcript, search_stems,
+        content='messages', content_rowid='rowid',
+        tokenize='unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts(rowid, text, sender_name, transcript, search_stems)
+        VALUES (new.rowid, new.text, new.sender_name, new.transcript, wa_stems(new.text, new.transcript));
+    END;
+    CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, text, sender_name, transcript, search_stems)
+        VALUES ('delete', old.rowid, old.text, old.sender_name, old.transcript, wa_stems(old.text, old.transcript));
+    END;
+    CREATE TRIGGER messages_au AFTER UPDATE OF text, sender_name, transcript ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, text, sender_name, transcript, search_stems)
+        VALUES ('delete', old.rowid, old.text, old.sender_name, old.transcript, wa_stems(old.text, old.transcript));
+        INSERT INTO messages_fts(rowid, text, sender_name, transcript, search_stems)
+        VALUES (new.rowid, new.text, new.sender_name, new.transcript, wa_stems(new.text, new.transcript));
+    END;
+    INSERT INTO messages_fts(rowid, text, sender_name, transcript, search_stems)
+        SELECT rowid, text, sender_name, transcript, wa_stems(text, transcript) FROM messages;
+    "#,
 ];
 
 /// Schema of the server registry database (`server.db`): accounts, OAuth,
@@ -626,6 +660,8 @@ impl Db {
 pub fn open_connection(path: &Path, key: &Key32) -> Result<Connection> {
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
     conn.execute_batch(&sqlcipher_key_pragma(key))?;
+    // Used by the messages_fts triggers (Hebrew prefix stems).
+    crate::hebrew::register(&conn)?;
     let cipher: Option<String> = conn
         .query_row("PRAGMA cipher_version", [], |r| r.get(0))
         .optional()?;
@@ -2266,7 +2302,14 @@ pub fn search_messages(conn: &Connection, p: &SearchParams<'_>) -> Result<Vec<Me
             params![p.fts_query, p.chat_jid, p.from_ts, p.to_ts, p.limit, p.include_groups],
             |r| {
                 let mut m = message_from_row(r)?;
-                m.snippet = r.get(N_MESSAGE_COLS)?;
+                let snippet: Option<String> = r.get(N_MESSAGE_COLS)?;
+                // Found through a word's Hebrew stem: FTS cannot mark it, so mark it here.
+                m.snippet = match (&snippet, &m.text) {
+                    (Some(s), Some(text)) if !s.contains('«') => {
+                        crate::hebrew::mark_match(text, p.fts_query, 16).or(snippet)
+                    }
+                    _ => snippet,
+                };
                 let t: Option<String> = r.get(N_MESSAGE_COLS + 1)?;
                 m.transcript_snippet = t.filter(|s| s.contains('«'));
                 Ok(m)
@@ -4549,6 +4592,45 @@ mod tests {
             let t = std::time::Instant::now();
             let n = backfill_names(c)?;
             eprintln!("backfill_names: {n} changes in {:?}", t.elapsed());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn hebrew_prefix_search() {
+        const C: &str = "972500000077@s.whatsapp.net";
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            insert_message(c, &msg(C, "H1", "קניתי לצירים חדשים", 100, false))?;
+            insert_message(c, &msg(C, "H2", "זה היה בפלא", 110, false))?;
+            insert_message(c, &msg(C, "H3", "ממש לפלא", 120, false))?;
+            insert_message(c, &msg(C, "H4", "פלאפל טעים", 130, false))?;
+            let ids = |c: &Connection, q: &str| -> Result<Vec<String>> {
+                let q = fts_query(q, false).unwrap();
+                let mut v: Vec<String> = search_messages(c, &SearchParams { fts_query: &q, chat_jid: None, from_ts: None, to_ts: None, include_groups: true, limit: 10 })?
+                    .into_iter()
+                    .map(|m| m.id)
+                    .collect();
+                v.sort();
+                Ok(v)
+            };
+            assert_eq!(ids(c, "צירים")?, ["H1"]);
+            assert_eq!(ids(c, "לצירים")?, ["H1"]);
+            assert_eq!(ids(c, "פלא")?, ["H2", "H3"], "not פלאפל");
+            assert_eq!(ids(c, "פלאפל")?, ["H4"]);
+            // The stem-only hit is marked in the snippet.
+            let q = fts_query("צירים", false).unwrap();
+            let hit = &search_messages(c, &SearchParams { fts_query: &q, chat_jid: None, from_ts: None, to_ts: None, include_groups: true, limit: 1 })?[0];
+            assert_eq!(hit.snippet.as_deref(), Some("קניתי «לצירים» חדשים"));
+            // Edits, deletions and transcripts keep the stems in step.
+            apply_edit(c, C, "H1", "קניתי מנעולים", 140)?;
+            assert!(ids(c, "צירים")?.is_empty());
+            assert_eq!(ids(c, "מנעולים")?, ["H1"]);
+            c.execute("UPDATE messages SET transcript = 'נדבר בשבוע הבא' WHERE id = 'H4'", [])?;
+            assert_eq!(ids(c, "שבוע")?, ["H4"]);
+            c.execute("DELETE FROM messages WHERE id = 'H3'", [])?;
+            assert_eq!(ids(c, "פלא")?, ["H2"]);
             Ok(())
         })
         .unwrap();
