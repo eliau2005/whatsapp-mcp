@@ -8,6 +8,9 @@ read, search and send messages on **your own WhatsApp account**, built in Rust a
   paired by QR code or pairing code from the CLI or the admin dashboard.
 - **Storage**: every incoming and outgoing message in SQLite with an **FTS5** full-text index. Media
   is downloaded and decrypted the moment it arrives, since WhatsApp media links expire.
+- **Voice notes**: transcribed automatically (Hebrew by default) with Google Speech-to-Text when you
+  set an API key, or locally on the CPU with whisper.cpp and the ivrit.ai Hebrew model. Transcripts
+  show up in `read_chat` and are full-text searchable.
 - **Encryption at rest**: both databases use **SQLCipher**, and media files use XChaCha20-Poly1305. All
   keys are derived from one externally supplied secret.
 - **MCP**: [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) Streamable HTTP on `axum`, one
@@ -85,7 +88,7 @@ dropped. Only the `/data` volume is writable.
 ### Without Docker
 
 ```sh
-cargo build --release                                   # needs a C compiler, perl and make (vendored OpenSSL/SQLCipher)
+cargo build --release                                   # needs a C/C++ compiler, perl, make, cmake and libclang (see below)
 ./target/release/whatsapp-mcp gen-key > secrets/db_key
 ./target/release/whatsapp-mcp hash-password > secrets/admin_password_hash
 ./target/release/whatsapp-mcp totp-setup                # put the printed secret in secrets/totp_secret
@@ -96,26 +99,63 @@ cp config.example.toml config.toml && $EDITOR config.toml
 Run it as an unprivileged user (e.g. a systemd unit with `User=whatsapp-mcp`, `DynamicUser=yes` or
 `ProtectSystem=strict`).
 
+Build dependencies: vendored OpenSSL/SQLCipher need a C compiler, `perl` and `make`; local voice
+transcription (the default `local-stt` feature) compiles whisper.cpp and libopus, which needs `cmake`,
+a C++ compiler and libclang (Debian/Ubuntu: `apt install build-essential cmake clang libclang-dev`).
+A native build optimises whisper.cpp for the build machine's CPU; set `GGML_NATIVE=OFF` to build a
+binary for other machines (x86-64 with AVX2). `cargo build --release --no-default-features` leaves
+the local engine out (Google Speech-to-Text still works). The local engine needs no JIT, so it runs
+under `MemoryDenyWriteExecute=yes`; its model is stored in the data directory, which must be writable
+(as it already is under `ProtectSystem=strict` with `ReadWritePaths=`).
+
 ## MCP tools
 
 | Tool | What it does |
 |---|---|
 | `list_chats` | Chats by recency with unread counts and last-message preview; filter by name/number, unread, archived. |
-| `read_chat` | Messages of one chat (oldest first), paging with `before` / `after`. |
-| `search_messages` | FTS5 full-text search (diacritics-insensitive, `prefix*`), optionally per chat and time range. |
+| `read_chat` | Messages of one chat (oldest first), paging with `before` / `after`. Replies show who and what they quote (a short excerpt and its date), voice notes their transcript. |
+| `search_messages` | FTS5 full-text search (diacritics-insensitive, `prefix*`) over messages and voice-note transcripts, optionally per chat and time range. |
 | `search_contacts` | Contacts and chats by name or phone number. Returns JIDs for the other tools. |
 | `send_message` | Send text, optionally as a reply to a message. |
 | `send_file` | Send an image / video / audio / document given as **base64** or a **URL**. URL fetching is SSRF-protected. |
 | `download_media` | **Images** come back directly as image content. Other files come back as a **signed URL** valid for `media.signed_url_ttl_secs` (default 5 min). |
 | `mark_read` | Send read receipts for specific messages or everything unread in a chat. **Disabled by default** (`policy.allow_mark_read`): the tool isn't offered to Claude unless you enable it, so reading chats through Claude never turns your blue ticks on. |
+| `transcribe_voice` | Transcribe voice notes by message id, or a chat's voice notes in a time range; `retranscribe` to redo, `engine` = `auto` / `google` / `local`. Up to `transcription.sync_max_messages` notes are transcribed right away, larger requests are queued and reported with their status. |
 
 Recipients can be given as `+15551234567`, `15551234567`, or a JID (`...@s.whatsapp.net`, `...@g.us`,
 `...@lid`).
 
+### Voice notes
+
+Every voice note is transcribed in the background once its audio is downloaded, so `read_chat`
+usually already shows a `voice_transcript` block (labelled with the engine and language), and
+`search_messages` finds words spoken in it. Voice notes from the 30 days (`transcription.backlog_days`)
+before the feature first ran are transcribed too, newest first; older ones on request
+(`transcribe_voice`) or with *Transcribe backlog* in the dashboard. Job state (pending, done, failed,
+skipped, engine, language, error) is stored per message and survives restarts.
+
+- **Google Speech-to-Text** (v1 REST, `he-IL` by default) is used when you paste an API key in the
+  dashboard's *Voice transcription* card. The key is stored in the encrypted database and never shown
+  again; *Remove key* switches back to the local engine. Notes up to a minute use `speech:recognize`,
+  longer ones `speech:longrunningrecognize`. The audio is sent to Google.
+- **Local** ([whisper.cpp](https://github.com/ggml-org/whisper.cpp) on the CPU, one note at a time):
+  the ivrit.ai Hebrew [whisper-large-v3-turbo](https://huggingface.co/ivrit-ai/whisper-large-v3-turbo-ggml)
+  model, q8_0-quantised (874 MB download, roughly 1.2-1.5 GB of RAM while loaded, freed after 15 idle
+  minutes). It is downloaded into `<data_dir>/models/` the first time it is needed (or with
+  *Download model now*), checked against its size and SHA-256, and only then moved into place. The
+  default file is byte-identical to running `whisper-quantize ggml-model.bin out.bin q8_0`
+  (whisper.cpp 1.8.3) on ivrit.ai's official f16 model, so you can produce it yourself and point
+  `transcription.model_path` at it. Speed: about 7 s per 30 s of audio with 8 threads on a recent
+  desktop CPU (whisper works in 30 s windows, so short notes cost about the same; slower server
+  cores take longer).
+- When Google fails for a note, the local engine takes over (after downloading its model if needed).
+
+Transcripts are third-party content like any message text and are returned inside untrusted blocks.
+
 ## Security model
 
 **Prompt injection.** Anything a third party can write (message text, captions, contact and group
-names, file names) is returned inside `<untrusted_whatsapp_content>` blocks after a security notice,
+names, file names, voice-note transcripts, quoted excerpts) is returned inside `<untrusted_whatsapp_content>` blocks after a security notice,
 and the server instructions tell Claude to treat it as data. Text that tries to close or forge those
 blocks is neutralised. The server also limits what injected text could achieve:
 
@@ -198,6 +238,10 @@ cargo clippy
 RUST_LOG=debug,whatsapp_rust=info cargo run -- serve
 ```
 
+Tests never download the speech model; engines are mocked. To try the real local engine:
+`WAMCP_TEST_MODEL=/path/model.bin WAMCP_TEST_OGG=/path/note.ogg cargo test -- --ignored --nocapture whisper_smoke`.
+
 Code map: `wa/` (WhatsApp manager, event → storage), `db.rs` (SQLCipher + FTS5), `mcp.rs` (tools),
+`transcribe/` (voice notes: Ogg/Opus, Google and whisper.cpp engines, model download, worker),
 `oauth.rs`, `admin.rs`, `policy.rs` (send policy, approvals, rate limits, audit, SSRF-safe fetch),
 `untrusted.rs`, `crypto.rs`, `media.rs`, `backup.rs`, `control.rs` (loopback API for the CLI).

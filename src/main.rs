@@ -13,6 +13,7 @@ mod media;
 mod oauth;
 mod policy;
 mod ratelimit;
+mod transcribe;
 mod untrusted;
 mod wa;
 mod web;
@@ -271,6 +272,10 @@ async fn serve(config: Config) -> Result<()> {
     });
     // Single-account layout: server-level state shares the account database.
     let app = Arc::new(App::new(config.clone(), db, vec![account], keys, admin, db::now()));
+    // Voice-note transcription: one worker per account.
+    for acct in app.all_accounts() {
+        app.stt.spawn_worker(acct, shutdown.clone());
+    }
 
     // Periodic limiter cleanup.
     {

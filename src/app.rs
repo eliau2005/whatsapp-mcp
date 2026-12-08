@@ -15,6 +15,7 @@ use crate::db::Db;
 use crate::media::MediaStore;
 use crate::policy::Policy;
 use crate::ratelimit::Limiter;
+use crate::transcribe::Stt;
 use crate::wa::Wa;
 
 /// One linked WhatsApp account and everything private to it.
@@ -64,6 +65,8 @@ pub struct App {
     pub auth_ip_limiter: Limiter,
     pub auth_global_limiter: Limiter,
     pub started_at: i64,
+    /// Voice-note transcription (engines are server-level; jobs per account).
+    pub stt: Arc<Stt>,
 }
 
 /// Password hash + TOTP secret guarding the OAuth consent screen and dashboard.
@@ -88,7 +91,9 @@ impl App {
         started_at: i64,
     ) -> Self {
         let (http_limiter, auth_ip_limiter, auth_global_limiter) = Self::limiters(&cfg);
+        let stt = Stt::new(cfg.clone(), server_db.clone());
         Self {
+            stt,
             cfg,
             server_db,
             accounts: RwLock::new(accounts),

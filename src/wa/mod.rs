@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use whatsapp_rust::ConnectAdmission;
 use whatsapp_rust::download::DownloadLimits;
@@ -129,6 +129,8 @@ struct Inner {
     group_fetch: StdMutex<HashSet<String>>,
     media_inflight: StdMutex<HashSet<i64>>,
     lid_backfill_running: AtomicBool,
+    /// Rowids whose media was just stored (voice-note transcription listens).
+    media_stored: broadcast::Sender<i64>,
 }
 
 /// Raw event handler: runs inline on the dispatch path, so we only enqueue
@@ -220,6 +222,7 @@ impl Wa {
             group_fetch: StdMutex::new(HashSet::new()),
             media_inflight: StdMutex::new(HashSet::new()),
             lid_backfill_running: AtomicBool::new(false),
+            media_stored: broadcast::channel(256).0,
         });
         tokio::spawn(inner.clone().event_loop(event_rx));
         tokio::spawn(inner.clone().media_worker(media_rx));
@@ -499,6 +502,7 @@ impl Wa {
             raw: Some(raw),
             is_read: true,
             source: "sent".into(),
+            ..Default::default()
         };
         let rowid = self.inner.db.call(move |c| db::insert_message(c, &new)).await?;
         if let Some(rowid) = rowid {
@@ -553,6 +557,16 @@ impl Wa {
     /// Download (or retry) a message's media right now.
     pub async fn download_media_now(&self, rowid: i64) -> Result<()> {
         self.inner.download_media(rowid).await
+    }
+
+    /// Notifications (message rowids) whenever downloaded media is stored.
+    pub fn subscribe_media_stored(&self) -> broadcast::Receiver<i64> {
+        self.inner.media_stored.subscribe()
+    }
+
+    /// Whether WhatsApp is connected (media can be downloaded).
+    pub fn is_connected(&self) -> bool {
+        self.inner.status.borrow().state == ConnState::Connected
     }
 }
 
@@ -897,6 +911,7 @@ impl Inner {
                     })
                     .await?;
                 tracing::debug!(rowid, size, "media stored");
+                let _ = self.media_stored.send(rowid);
                 Ok(())
             }
             Err(e) => {
@@ -1326,6 +1341,8 @@ impl Inner {
                     raw,
                     is_read: src.is_from_me,
                     source: source.into(),
+                    quoted_sender_jid: content.quoted_sender,
+                    quoted_excerpt: content.quoted_excerpt,
                 };
                 let rowid = self.db.call(move |c| db::insert_message(c, &new)).await?;
                 if let (Some(rowid), Some("pending")) = (rowid, media_status.as_deref()) {
@@ -1551,6 +1568,8 @@ fn build_history_batch(
                 raw: content.media.as_ref().map(|_| msg.encode_to_vec()),
                 is_read: true,
                 source: "history".into(),
+                quoted_sender_jid: content.quoted_sender,
+                quoted_excerpt: content.quoted_excerpt,
             });
         }
     }

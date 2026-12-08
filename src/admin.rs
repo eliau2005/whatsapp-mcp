@@ -1,6 +1,6 @@
 //! Admin dashboard (`/admin`): login with password + TOTP, WhatsApp pairing,
 //! group-chat access switch, approvals for sends to new numbers, allowlist,
-//! audit log and connected OAuth clients.
+//! audit log, connected OAuth clients and voice transcription (Google key, model, backlog).
 
 use std::fmt::Write as _;
 
@@ -42,6 +42,9 @@ pub fn routes() -> Router<SharedApp> {
         .route("/admin/audit", get(audit))
         .route("/admin/clients", get(clients))
         .route("/admin/clients/{id}/revoke", post(revoke_client))
+        .route("/admin/transcription/google-key", post(set_google_key))
+        .route("/admin/transcription/model", post(download_model))
+        .route("/admin/transcription/backlog", post(transcribe_backlog))
 }
 
 struct Session {
@@ -287,8 +290,170 @@ async fn dashboard(State(app): State<SharedApp>, headers: HeaderMap) -> Response
         failed = stats.media_failed,
         url = esc(&app.cfg.server.public_url),
     );
+    body.push_str(&transcription_card(&app, &csrf).await);
     let nonce = crypto::random_token(16);
     page("Status", &body, Some((&nonce, STATUS_JS)))
+}
+
+fn mb(bytes: u64) -> String {
+    format!("{:.0} MB", bytes as f64 / 1_000_000.0)
+}
+
+/// Voice transcription: engines, counters and actions.
+async fn transcription_card(app: &App, csrf: &str) -> String {
+    use crate::transcribe::model::ModelStatus;
+    let st = app.stt.status();
+    let mut totals = db::TranscriptionStats::default();
+    for acct in app.all_accounts() {
+        if let Ok(s) = acct.db.call(|c| db::transcription_stats(c)).await {
+            totals.done += s.done;
+            totals.pending += s.pending;
+            totals.running += s.running;
+            totals.failed += s.failed;
+            totals.skipped += s.skipped;
+            totals.not_queued += s.not_queued;
+        }
+    }
+    let t = &app.cfg.transcription;
+    let mut card = String::from("<div class=card><h2>Voice transcription</h2>");
+    if !st.enabled {
+        card.push_str("<p class=muted>Automatic transcription is off (<code>transcription.enabled = false</code>); <code>transcribe_voice</code> still works on request.</p>");
+    }
+    let google = if st.google_key_set {
+        "<b class=ok>API key set</b> (used first; the local model is the fallback)"
+    } else {
+        "<b>not configured</b>"
+    };
+    let _ = write!(
+        card,
+        r#"<p>Google Speech-to-Text ({lang}): {google}</p>
+<form method=post action="/admin/transcription/google-key" autocomplete=off><input type=hidden name=csrf value="{csrf}">
+<label>Google Cloud API key (Speech-to-Text API enabled; stored encrypted, never shown again)<input type=password name=key autocomplete=off></label>
+<div class=row><button name=action value=set>Save key</button>{clear}</div></form>"#,
+        lang = esc(&t.google_language),
+        clear = if st.google_key_set { "<button name=action value=clear class=secondary>Remove key</button>" } else { "" },
+    );
+    let local = if !st.local_compiled {
+        "not included in this build (<code>local-stt</code> feature)".to_string()
+    } else if !st.local_available {
+        "disabled in the configuration".to_string()
+    } else {
+        let state = match &st.model {
+            Some(ModelStatus::Ready { bytes }) => format!("<b class=ok>model present</b> ({})", mb(*bytes)),
+            Some(ModelStatus::Downloading { done, total }) => format!(
+                "<b>downloading model</b>: {}{}",
+                mb(*done),
+                total.map(|t| format!(" of {} ({:.0}%)", mb(t), *done as f64 * 100.0 / t.max(1) as f64)).unwrap_or_default()
+            ),
+            Some(ModelStatus::Failed { error }) => format!("<b class=err>model unavailable</b>: {}", esc(error)),
+            Some(ModelStatus::Missing) | None => "model not downloaded yet (downloads on first use)".into(),
+        };
+        format!(
+            "{state}{loaded}<br><span class=muted>{path} · language <code>{lang}</code></span>",
+            loaded = if st.model_loaded { " · loaded in memory" } else { "" },
+            path = esc(st.model_path.as_deref().unwrap_or("")),
+            lang = esc(&t.language),
+        )
+    };
+    let _ = write!(card, "<p>Local whisper.cpp engine: {local}</p>");
+    if st.local_available && !matches!(st.model, Some(ModelStatus::Ready { .. } | ModelStatus::Downloading { .. })) {
+        let _ = write!(
+            card,
+            r#"<form method=post action="/admin/transcription/model"><input type=hidden name=csrf value="{csrf}"><button class=secondary>Download model now</button></form>"#
+        );
+    }
+    let _ = write!(
+        card,
+        r#"<p>{done} transcribed · {pending} queued · {running} in progress · {failed} failed · {skipped} skipped · {nq} not queued (older than {days} days or media missing)</p>
+<form method=post action="/admin/transcription/backlog"><input type=hidden name=csrf value="{csrf}">
+<label>Transcribe the backlog: voice notes of the last N days without a transcript, failed ones included (empty = all stored)<input name=days inputmode=numeric pattern="[0-9]*" placeholder="all"></label>
+<button>Transcribe backlog</button></form></div>"#,
+        done = totals.done,
+        pending = totals.pending,
+        running = totals.running,
+        failed = totals.failed,
+        skipped = totals.skipped,
+        nq = totals.not_queued,
+        days = t.backlog_days,
+    );
+    card
+}
+
+#[derive(Deserialize)]
+struct GoogleKeyForm {
+    csrf: String,
+    action: String,
+    key: Option<String>,
+}
+
+async fn set_google_key(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<GoogleKeyForm>) -> Response {
+    if let Err(r) = authorized(&app, &headers, &f.csrf).await {
+        return r;
+    }
+    let (key, action) = match f.action.as_str() {
+        "clear" => (None, "stt_google_key_clear"),
+        _ => match f.key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            Some(k) => (Some(k.to_string()), "stt_google_key_set"),
+            None => return message_page(&f.csrf, "Voice transcription", "Paste an API key first.", false),
+        },
+    };
+    if let Err(e) = app.stt.set_google_key(key).await {
+        return message_page(&f.csrf, "Voice transcription", &e.to_string(), false);
+    }
+    let _ = app
+        .server_db
+        .call(move |c| db::audit(c, "admin", action, None, None, "ok", &json!({})))
+        .await;
+    Redirect::to("/admin").into_response()
+}
+
+async fn download_model(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
+    if let Err(r) = authorized(&app, &headers, &f.csrf).await {
+        return r;
+    }
+    if !app.stt.status().local_available {
+        return message_page(&f.csrf, "Voice transcription", "The local engine is not available.", false);
+    }
+    app.stt.prepare_local(true);
+    Redirect::to("/admin").into_response()
+}
+
+#[derive(Deserialize)]
+struct BacklogForm {
+    csrf: String,
+    days: Option<String>,
+}
+
+async fn transcribe_backlog(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<BacklogForm>) -> Response {
+    if let Err(r) = authorized(&app, &headers, &f.csrf).await {
+        return r;
+    }
+    let since = match f.days.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        None => None,
+        Some(d) => match d.parse::<u32>() {
+            Ok(days) => Some(now() - i64::from(days) * 86_400),
+            Err(_) => return message_page(&f.csrf, "Voice transcription", "Days must be a whole number.", false),
+        },
+    };
+    let mut queued = 0;
+    for acct in app.all_accounts() {
+        match app.stt.queue_backlog(&acct, since).await {
+            Ok(n) => {
+                queued += n;
+                let _ = acct
+                    .db
+                    .call(move |c| db::audit(c, "admin", "transcribe_backlog", None, None, "ok", &json!({ "queued": n })))
+                    .await;
+            }
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
+    }
+    message_page(
+        &f.csrf,
+        "Voice transcription",
+        &format!("Queued {queued} voice note(s); they are transcribed in the background, newest first."),
+        true,
+    )
 }
 
 async fn pair_qr(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {

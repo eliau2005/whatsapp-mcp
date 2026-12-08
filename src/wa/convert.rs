@@ -22,7 +22,14 @@ pub struct Content {
     pub text: Option<String>,
     pub quoted_id: Option<String>,
     pub media: Option<MediaMeta>,
+    /// Sender of the quoted message (bare JID), from the reply's context.
+    pub quoted_sender: Option<String>,
+    /// Short excerpt of the quoted message embedded in the reply.
+    pub quoted_excerpt: Option<String>,
 }
+
+/// Longest quoted excerpt kept at ingest (displayed shorter).
+pub const QUOTED_EXCERPT_MAX: usize = 120;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaMeta {
@@ -40,6 +47,48 @@ fn quoted(ctx: &MessageField<wa::ContextInfo>) -> Option<String> {
 }
 
 pub fn extract(message: &wa::Message) -> Extracted {
+    let mut e = extract_content(message);
+    if let Extracted::Message(c) = &mut e
+        && c.quoted_id.is_some()
+        && c.kind != "reaction"
+        && let Some(ctx) = context_info(message.get_base_message())
+    {
+        c.quoted_sender = ctx.participant.as_deref().and_then(bare_jid);
+        c.quoted_excerpt = ctx.quoted_message.as_option().and_then(|q| match extract_content(q) {
+            Extracted::Message(qc) => {
+                let line = crate::db::preview_text(qc.kind, qc.text.as_deref(), false);
+                Some(crate::db::excerpt(&line, QUOTED_EXCERPT_MAX)).filter(|s| !s.is_empty())
+            }
+            _ => None,
+        });
+    }
+    e
+}
+
+/// `user@server` without device/agent parts.
+fn bare_jid(s: &str) -> Option<String> {
+    let (user, server) = s.split_once('@')?;
+    let user = user.split(':').next()?.split('.').next()?;
+    (!user.is_empty() && !server.is_empty()).then(|| format!("{user}@{server}"))
+}
+
+/// The context (reply/quote information) of whichever content the message carries.
+fn context_info(m: &wa::Message) -> Option<&wa::ContextInfo> {
+    let ctx = [
+        m.extended_text_message.as_option().map(|x| &x.context_info),
+        m.image_message.as_option().map(|x| &x.context_info),
+        m.video_message.as_option().map(|x| &x.context_info),
+        m.ptv_message.as_option().map(|x| &x.context_info),
+        m.audio_message.as_option().map(|x| &x.context_info),
+        m.document_message.as_option().map(|x| &x.context_info),
+        m.sticker_message.as_option().map(|x| &x.context_info),
+        m.location_message.as_option().map(|x| &x.context_info),
+        m.contact_message.as_option().map(|x| &x.context_info),
+    ];
+    ctx.into_iter().flatten().find_map(|c| c.as_option())
+}
+
+fn extract_content(message: &wa::Message) -> Extracted {
     let m = message.get_base_message();
 
     if let Some(p) = m.protocol_message.as_option() {
@@ -82,6 +131,7 @@ pub fn extract(message: &wa::Message) -> Extracted {
             text: Some(text),
             quoted_id: quoted(&t.context_info),
             media: None,
+            ..Default::default()
         });
     }
     if let Some(i) = m.image_message.as_option() {
@@ -94,6 +144,7 @@ pub fn extract(message: &wa::Message) -> Extracted {
                 file_name: None,
                 size: i.file_length,
             }),
+            ..Default::default()
         });
     }
     if let Some(v) = m.video_message.as_option().or(m.ptv_message.as_option()) {
@@ -106,6 +157,7 @@ pub fn extract(message: &wa::Message) -> Extracted {
                 file_name: None,
                 size: v.file_length,
             }),
+            ..Default::default()
         });
     }
     if let Some(a) = m.audio_message.as_option() {
@@ -118,6 +170,7 @@ pub fn extract(message: &wa::Message) -> Extracted {
                 file_name: None,
                 size: a.file_length,
             }),
+            ..Default::default()
         });
     }
     if let Some(d) = m.document_message.as_option() {
@@ -138,6 +191,7 @@ pub fn extract(message: &wa::Message) -> Extracted {
                 file_name,
                 size: d.file_length,
             }),
+            ..Default::default()
         });
     }
     if let Some(s) = m.sticker_message.as_option() {
@@ -150,6 +204,7 @@ pub fn extract(message: &wa::Message) -> Extracted {
                 file_name: None,
                 size: s.file_length,
             }),
+            ..Default::default()
         });
     }
     if let Some(l) = m.location_message.as_option() {
@@ -166,6 +221,7 @@ pub fn extract(message: &wa::Message) -> Extracted {
             text: Some(text),
             quoted_id: quoted(&l.context_info),
             media: None,
+            ..Default::default()
         });
     }
     if let Some(l) = m.live_location_message.as_option() {
@@ -185,6 +241,7 @@ pub fn extract(message: &wa::Message) -> Extracted {
             text: Some(contact_text(c.display_name.as_deref(), c.vcard.as_deref())),
             quoted_id: quoted(&c.context_info),
             media: None,
+            ..Default::default()
         });
     }
     if let Some(ca) = m.contacts_array_message.as_option() {
@@ -212,6 +269,7 @@ pub fn extract(message: &wa::Message) -> Extracted {
             }),
             quoted_id: target,
             media: None,
+            ..Default::default()
         });
     }
     if let Some(poll) = m
@@ -395,6 +453,46 @@ mod tests {
             extract(&m),
             Extracted::Edit { target_id: "X1".into(), new_text: "fixed typo".into() }
         );
+    }
+
+    #[test]
+    fn replies_keep_an_excerpt_of_the_quoted_message() {
+        let reply = |quoted: wa::Message| {
+            let mut m = wa::Message::default();
+            m.extended_text_message = MessageField::some({
+                let mut t = wa::message::ExtendedTextMessage::default();
+                t.text = Some("sure".into());
+                t.context_info = MessageField::some({
+                    let mut c = wa::ContextInfo::default();
+                    c.stanza_id = Some("ORIG".into());
+                    c.participant = Some("972500000001:12@s.whatsapp.net".into());
+                    c.quoted_message = MessageField::some(quoted);
+                    c
+                });
+                t
+            });
+            m
+        };
+        let Extracted::Message(c) = extract(&reply(wa::Message::text("long words ".repeat(40)))) else { panic!() };
+        assert_eq!(c.quoted_id.as_deref(), Some("ORIG"));
+        assert_eq!(c.quoted_sender.as_deref(), Some("972500000001@s.whatsapp.net"));
+        let excerpt = c.quoted_excerpt.unwrap();
+        assert_eq!(excerpt.chars().count(), QUOTED_EXCERPT_MAX);
+        assert!(excerpt.starts_with("long words long") && excerpt.ends_with('…'));
+
+        let mut voice = wa::Message::default();
+        voice.audio_message = MessageField::some({
+            let mut a = wa::message::AudioMessage::default();
+            a.ptt = Some(true);
+            a.seconds = Some(7);
+            a
+        });
+        let Extracted::Message(c) = extract(&reply(voice)) else { panic!() };
+        assert_eq!(c.quoted_excerpt.as_deref(), Some("[voice] (7s)"));
+
+        // Plain messages and reactions carry no quote excerpt.
+        let Extracted::Message(c) = extract(&wa::Message::text("hi")) else { panic!() };
+        assert_eq!((c.quoted_sender, c.quoted_excerpt), (None, None));
     }
 
     #[test]
