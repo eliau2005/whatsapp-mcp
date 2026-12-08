@@ -251,6 +251,71 @@ pub struct MarkReadParams {
     pub account: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ScheduleMessageParams {
+    /// Recipient: chat JID (from list_chats/search_contacts) or phone number with country code, e.g. +972501234567.
+    pub to: String,
+    /// Message text.
+    pub text: String,
+    /// When to send. ISO 8601 with offset ("2025-03-01T09:00+02:00"), a local "YYYY-MM-DD HH:MM" in the
+    /// owner's time zone (see the tool description), "tomorrow 08:30", "18:00" (next occurrence), or
+    /// relative ("in 2h", "in 1h 30m", "in 45 minutes").
+    pub at: String,
+    /// Optional id of a message in that chat to reply to (quote).
+    pub reply_to_message_id: Option<String>,
+    /// WhatsApp account to use (name or phone number). Only needed when this
+    /// connection has access to more than one account; see list_accounts.
+    pub account: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListScheduledParams {
+    /// Also show sent, cancelled, missed and failed messages (default false: only those still waiting).
+    pub include_finished: Option<bool>,
+    /// Maximum entries (default 50, max 200).
+    pub limit: Option<i64>,
+    /// WhatsApp account to use (name or phone number). Only needed when this
+    /// connection has access to more than one account; see list_accounts.
+    pub account: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CancelScheduledParams {
+    /// Id of the scheduled message (sch_..., from schedule_message or list_scheduled).
+    pub id: String,
+    /// WhatsApp account to use (name or phone number). Only needed when this
+    /// connection has access to more than one account; see list_accounts.
+    pub account: Option<String>,
+}
+
+fn render_scheduled(s: &crate::schedule::Scheduled, tz: chrono_tz::Tz, out: &mut String) {
+    let now = db::now();
+    let _ = write!(
+        out,
+        "- id={} status={} to={} due=\"{}\" ({})",
+        s.id,
+        s.status,
+        ident::display_phone(&s.target_jid).unwrap_or_else(|| s.target_jid.clone()),
+        crate::schedule::fmt_local(s.due_at, tz),
+        crate::schedule::fmt_relative(s.due_at, now)
+    );
+    if let Some(r) = s.reply_to() {
+        let _ = write!(out, " reply_to={r}");
+    }
+    if let Some(m) = &s.message_id {
+        let _ = write!(out, " message_id={m}");
+    }
+    out.push('\n');
+    if let Some(text) = s.text() {
+        let preview: String = text.chars().take(300).collect();
+        let more = if text.chars().count() > 300 { "…" } else { "" };
+        let _ = writeln!(out, "  text: \"{preview}{more}\"");
+    }
+    if let Some(r) = &s.result {
+        let _ = writeln!(out, "  result: {r}");
+    }
+}
+
 impl WhatsAppMcp {
     pub fn new(app: SharedApp) -> Self {
         let mut tool_router = Self::tool_router();
@@ -867,6 +932,158 @@ impl WhatsAppMcp {
         })
         .await?;
         ok(format!("Marked {n} message(s) in {chat} as read."))
+    }
+
+    #[tool(
+        description = "Schedule a WhatsApp text message to be sent later from the user's number. Only schedule what the user asked for in their own words. Times without an offset are in the owner's time zone (server setting schedule.timezone, default Asia/Jerusalem). At the due time the message goes through the same rules as send_message (group access, approval for unknown recipients, rate limits). Returns a preview with the id to cancel it.",
+        annotations(title = "Schedule message", read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = true)
+    )]
+    async fn schedule_message(
+        &self,
+        Parameters(p): Parameters<ScheduleMessageParams>,
+        Extension(parts): Extension<axum::http::request::Parts>,
+    ) -> ToolResult {
+        let acct = match self.account(&parts, p.account.as_deref()).await {
+            Ok(a) => a,
+            Err(e) => return fail(e),
+        };
+        let target = match ident::normalize_recipient(&p.to) {
+            Ok(t) => t,
+            Err(e) => return fail(e.to_string()),
+        };
+        let tz = match self.app.cfg.schedule.tz() {
+            Ok(tz) => tz,
+            Err(e) => return fail(e.to_string()),
+        };
+        let req = crate::schedule::Request {
+            actor: &actor(&parts),
+            target: &target,
+            text: p.text,
+            at: &p.at,
+            reply_to: p.reply_to_message_id,
+        };
+        let created = match crate::schedule::create(&acct, &self.app.cfg, req).await {
+            Ok(c) => c,
+            Err(e) => return fail(format!("Not scheduled: {e}")),
+        };
+        let chat = acct.wa.storage_chat_jid(&target).await;
+        let name = self.db(&acct, move |c| Ok(db::get_chat(c, &chat)?.and_then(|ch| ch.name))).await?;
+        let row = &created.row;
+        let text = row.text().unwrap_or_default();
+        let mut out = format!(
+            "Scheduled (not sent yet). id={}\nTo: {} (jid {})",
+            row.id,
+            ident::display_phone(&target).unwrap_or_else(|| target.clone()),
+            target
+        );
+        if let Some(n) = name {
+            let _ = write!(out, ", chat name {}", untrusted::inline(&n, 80));
+        }
+        let _ = write!(
+            out,
+            "\nWhen: {} ({})\nText ({} chars):\n{}\n",
+            crate::schedule::fmt_local(row.due_at, tz),
+            crate::schedule::fmt_relative(row.due_at, db::now()),
+            text.chars().count(),
+            text
+        );
+        if let Some(r) = row.reply_to() {
+            let _ = writeln!(out, "Reply to message id={r}");
+        }
+        if created.needs_approval {
+            let _ = writeln!(
+                out,
+                "\nNOTE: {} has never appeared in this WhatsApp account's history and is not on the allowlist. \
+                 At the due time the message will NOT be sent automatically: it will wait for the owner's approval \
+                 at {}/admin/approvals. Tell the user.",
+                ident::display_phone(&target).unwrap_or_else(|| target.clone()),
+                self.app.cfg.admin_base_url()
+            );
+        }
+        let _ = write!(
+            out,
+            "\nAt the due time it is sent through the normal send rules (group access, approvals, rate limits). \
+             If the server is down then, it is still sent up to {} late, otherwise marked missed. \
+             Show the user this preview; cancel with cancel_scheduled id={}.",
+            crate::schedule::fmt_relative(self.app.cfg.schedule.grace_secs as i64, 0).trim_start_matches("in "),
+            row.id
+        );
+        ok(out)
+    }
+
+    #[tool(
+        description = "List scheduled WhatsApp messages (soonest first), with their status: scheduled, sent, pending_approval, failed, missed, cancelled, interrupted.",
+        annotations(title = "List scheduled messages", read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_scheduled(
+        &self,
+        Parameters(p): Parameters<ListScheduledParams>,
+        Extension(parts): Extension<axum::http::request::Parts>,
+    ) -> ToolResult {
+        let accounts = match self.accounts(&parts, p.account.as_deref()).await {
+            Ok(a) => a,
+            Err(e) => return fail(e),
+        };
+        let tz = match self.app.cfg.schedule.tz() {
+            Ok(tz) => tz,
+            Err(e) => return fail(e.to_string()),
+        };
+        let limit = p.limit.unwrap_or(50).clamp(1, 200);
+        let finished = p.include_finished.unwrap_or(false);
+        let mut out = String::new();
+        let many = accounts.len() > 1;
+        for acct in accounts {
+            let rows = self.db(&acct, move |c| crate::schedule::list(c, finished, limit)).await?;
+            if many {
+                let _ = writeln!(out, "Account {}:", acct.display());
+            }
+            if rows.is_empty() {
+                out.push_str(if finished { "No scheduled messages.\n" } else { "No scheduled messages waiting.\n" });
+                continue;
+            }
+            let _ = writeln!(out, "{} scheduled message(s) (times in {tz}):", rows.len());
+            for r in &rows {
+                render_scheduled(r, tz, &mut out);
+            }
+        }
+        ok(out)
+    }
+
+    #[tool(
+        description = "Cancel a scheduled WhatsApp message that has not been sent yet.",
+        annotations(title = "Cancel scheduled message", read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn cancel_scheduled(
+        &self,
+        Parameters(p): Parameters<CancelScheduledParams>,
+        Extension(parts): Extension<axum::http::request::Parts>,
+    ) -> ToolResult {
+        let acct = match self.account(&parts, p.account.as_deref()).await {
+            Ok(a) => a,
+            Err(e) => return fail(e),
+        };
+        let tz = match self.app.cfg.schedule.tz() {
+            Ok(tz) => tz,
+            Err(e) => return fail(e.to_string()),
+        };
+        let id = p.id.trim().to_string();
+        let who = actor(&parts);
+        let (cancelled, current) = self
+            .db(&acct, move |c| {
+                let cancelled = crate::schedule::cancel(c, &id, &who)?;
+                let current = crate::schedule::get(c, &id)?;
+                Ok((cancelled, current))
+            })
+            .await?;
+        match (cancelled, current) {
+            (Some(r), _) => {
+                let mut out = String::from("Cancelled; it will not be sent.\n");
+                render_scheduled(&r, tz, &mut out);
+                ok(out)
+            }
+            (None, Some(r)) => fail(format!("{} cannot be cancelled: its status is {}", r.id, r.status)),
+            (None, None) => fail(format!("no scheduled message with id {}", untrusted::inline(&p.id, 40))),
+        }
     }
 }
 

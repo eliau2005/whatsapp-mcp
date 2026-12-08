@@ -42,6 +42,11 @@ pub fn routes() -> Router<SharedApp> {
         .route("/admin/audit", get(audit))
         .route("/admin/clients", get(clients))
         .route("/admin/clients/{id}/revoke", post(revoke_client))
+        .route("/admin/unread", get(unread))
+        .route("/admin/unread/resync", post(resync_app_state))
+        .route("/admin/unread/clear", post(clear_unread))
+        .route("/admin/scheduled", get(scheduled))
+        .route("/admin/scheduled/{id}/cancel", post(cancel_scheduled))
 }
 
 struct Session {
@@ -95,7 +100,7 @@ fn no_account() -> Response {
 
 fn nav(csrf: &str) -> String {
     format!(
-        r#"<nav class=card><a href="/admin">Status</a><a href="/admin/approvals">Approvals</a><a href="/admin/allowlist">Allowlist</a><a href="/admin/audit">Audit log</a><a href="/admin/clients">Connected apps</a>
+        r#"<nav class=card><a href="/admin">Status</a><a href="/admin/approvals">Approvals</a><a href="/admin/allowlist">Allowlist</a><a href="/admin/unread">Unread</a><a href="/admin/scheduled">Scheduled</a><a href="/admin/audit">Audit log</a><a href="/admin/clients">Connected apps</a>
 <form class=inline method=post action="/admin/logout"><input type=hidden name=csrf value="{csrf}"><button class=secondary>Sign out</button></form></nav>"#
     )
 }
@@ -657,4 +662,180 @@ async fn revoke_client(
         })
         .await;
     Redirect::to("/admin/clients").into_response()
+}
+
+fn opt_ts(t: Option<i64>) -> String {
+    t.map(fmt_ts).unwrap_or_else(|| "—".into())
+}
+
+/// Unread chats and the state of read synchronisation with the phone, to
+/// check in production that reads on the phone arrive here.
+async fn unread(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
+    let Some(sess) = session(&app, &headers).await else {
+        return Redirect::to("/admin").into_response();
+    };
+    let o = match acct.db.call(|c| crate::readsync::overview(c, 200)).await {
+        Ok(o) => o,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let csrf = esc(&sess.csrf);
+    let mut body = nav(&csrf);
+    let _ = write!(
+        body,
+        r#"<div class=card><h1>Unread chats</h1><p>{chats} chat(s), {msgs} unread message(s). Reading a chat on the phone should clear it here within seconds.</p>
+<table><tr><th>Chat</th><th>Name</th><th>Unread</th><th>Oldest unread</th><th>Newest unread</th><th>Read on phone up to</th><th></th></tr>"#,
+        chats = o.unread_chats,
+        msgs = o.unread_messages,
+    );
+    for c in &o.chats {
+        let _ = write!(
+            body,
+            r#"<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><form method=post action="/admin/unread/clear"><input type=hidden name=csrf value="{csrf}"><input type=hidden name=jid value="{}"><button class=secondary>Mark read here</button></form></td></tr>"#,
+            esc(&ident::display_phone(&c.jid).unwrap_or_else(|| c.jid.clone())),
+            esc(c.name.as_deref().unwrap_or("")),
+            c.unread,
+            opt_ts(c.oldest_unread_at),
+            opt_ts(c.newest_unread_at),
+            opt_ts(c.read_until),
+            esc(&c.jid),
+        );
+    }
+    body.push_str(r#"</table><p class=muted>"Mark read here" only changes this server's copy (for state left over from before read sync worked); no read receipt is sent to WhatsApp.</p></div>"#);
+    let event = |v: &Option<serde_json::Value>| match v {
+        Some(v) => format!("{} <code>{}</code>", opt_ts(v["at"].as_i64()), esc(&v.to_string())),
+        None => "never".into(),
+    };
+    let _ = write!(
+        body,
+        r#"<div class=card><h2>Read sync</h2>
+<p>Last read receipt from the phone: {receipt}</p>
+<p>Last chat marked read/unread (app state): {app_state}</p>
+<p>Last app-state sync failure: {failure}</p>
+<p>Reads waiting for their message: {waiting} · reads known by message id: {applied} · counters <code>{counters}</code></p>
+<form method=post action="/admin/unread/resync"><input type=hidden name=csrf value="{csrf}"><button class=secondary>Re-sync chat read/unread state from WhatsApp</button></form>
+<p class=muted>Re-fetches the app-state collections as a snapshot and replays every "mark as read/unread" made on your devices. Live receipts need no action.</p></div>"#,
+        receipt = event(&o.last_self_receipt),
+        app_state = event(&o.last_app_state_read),
+        failure = event(&o.last_app_state_failure),
+        waiting = o.markers_waiting,
+        applied = o.markers_applied,
+        counters = esc(&o.counters.to_string()),
+    );
+    page("Unread", &body, None)
+}
+
+#[derive(Deserialize)]
+struct ClearUnreadForm {
+    csrf: String,
+    jid: String,
+}
+
+async fn clear_unread(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<ClearUnreadForm>) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
+    if let Err(r) = authorized(&app, &headers, &f.csrf).await {
+        return r;
+    }
+    let jid = f.jid.clone();
+    match acct
+        .db
+        .call(move |c| {
+            let n = crate::readsync::mark_read_locally(c, &jid)?;
+            db::audit(c, "admin", "mark_read_locally", Some(&jid), None, "ok", &json!({ "count": n }))
+        })
+        .await
+    {
+        Ok(()) => Redirect::to("/admin/unread").into_response(),
+        Err(e) => message_page(&f.csrf, "Unread", &e.to_string(), false),
+    }
+}
+
+async fn resync_app_state(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
+    if let Err(r) = authorized(&app, &headers, &f.csrf).await {
+        return r;
+    }
+    let result = acct.wa.resync_app_state().await;
+    let (status, msg) = match &result {
+        Ok(m) => ("ok", m.clone()),
+        Err(e) => ("failed", e.to_string()),
+    };
+    let m2 = msg.clone();
+    let _ = acct
+        .db
+        .call(move |c| db::audit(c, "admin", "resync_app_state", None, None, status, &json!({ "result": m2 })))
+        .await;
+    message_page(&f.csrf, "Re-sync", &msg, result.is_ok())
+}
+
+async fn scheduled(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
+    let Some(sess) = session(&app, &headers).await else {
+        return Redirect::to("/admin").into_response();
+    };
+    let tz = app.cfg.schedule.tz().unwrap_or(chrono_tz::Asia::Jerusalem);
+    let rows = acct.db.call(|c| crate::schedule::list(c, true, 300)).await.unwrap_or_default();
+    let csrf = esc(&sess.csrf);
+    let mut body = nav(&csrf);
+    let _ = write!(
+        body,
+        r#"<div class=card><h1>Scheduled messages</h1><p class=muted>Times in {tz}. Messages are sent at their due time through the normal send rules; if the server is down then, they are still sent up to {grace}s late, otherwise marked missed.</p>
+<table><tr><th>Due</th><th>To</th><th>Text</th><th>Status</th><th>Requested by</th><th></th></tr>"#,
+        tz = esc(&tz.to_string()),
+        grace = app.cfg.schedule.grace_secs,
+    );
+    if rows.is_empty() {
+        body.push_str("<tr><td colspan=6>Nothing scheduled.</td></tr>");
+    }
+    for r in rows {
+        let cancel = if r.status == "scheduled" {
+            format!(
+                r#"<form method=post action="/admin/scheduled/{id}/cancel"><input type=hidden name=csrf value="{csrf}"><button class=danger>Cancel</button></form>"#,
+                id = esc(&r.id)
+            )
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            body,
+            "<tr><td>{due}<br><span class=muted>{rel}</span></td><td><code>{to}</code></td><td><pre style=\"white-space:pre-wrap\">{text}</pre></td><td><span class=pill>{status}</span><br><span class=muted>{result}</span></td><td><code>{actor}</code><br><span class=muted>{id}</span></td><td>{cancel}</td></tr>",
+            due = esc(&crate::schedule::fmt_short(r.due_at, tz)),
+            rel = esc(&crate::schedule::fmt_relative(r.due_at, now())),
+            to = esc(&ident::display_phone(&r.target_jid).unwrap_or_else(|| r.target_jid.clone())),
+            text = esc(&r.text().unwrap_or_default()),
+            status = esc(&r.status),
+            result = esc(r.result.as_deref().unwrap_or("")),
+            actor = esc(&r.actor),
+            id = esc(&r.id),
+        );
+    }
+    body.push_str("</table></div>");
+    page("Scheduled", &body, None)
+}
+
+async fn cancel_scheduled(
+    State(app): State<SharedApp>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<CsrfForm>,
+) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
+    if let Err(r) = authorized(&app, &headers, &f.csrf).await {
+        return r;
+    }
+    match acct.db.call(move |c| crate::schedule::cancel(c, &id, "admin")).await {
+        Ok(Some(_)) => Redirect::to("/admin/scheduled").into_response(),
+        Ok(None) => message_page(&f.csrf, "Scheduled", "That message is no longer waiting to be sent.", false),
+        Err(e) => message_page(&f.csrf, "Scheduled", &e.to_string(), false),
+    }
 }

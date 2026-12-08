@@ -13,6 +13,8 @@ mod media;
 mod oauth;
 mod policy;
 mod ratelimit;
+mod readsync;
+mod schedule;
 mod untrusted;
 mod wa;
 mod web;
@@ -63,6 +65,16 @@ enum Command {
     Groups {
         #[arg(value_parser = ["on", "off", "status"])]
         state: String,
+    },
+    /// Show chats with unread messages and the state of read synchronisation
+    /// with the phone (works while the server runs).
+    Unread {
+        /// Maximum chats to list.
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
     },
     /// Manage numbers that may be messaged without prior history.
     Allowlist {
@@ -146,6 +158,7 @@ fn main() -> Result<()> {
             Command::Status => status(config).await,
             Command::Groups { state } => groups(config, &state),
             Command::Allowlist { action } => allowlist(config, action),
+            Command::Unread { limit, json } => unread(config, limit, json),
             Command::Backup { action } => backup_cmd(config, action),
             Command::Healthcheck { require_connected } => healthcheck(config, require_connected).await,
             Command::HashPassword | Command::TotpSetup { .. } | Command::GenKey => unreachable!(),
@@ -271,6 +284,9 @@ async fn serve(config: Config) -> Result<()> {
     });
     // Single-account layout: server-level state shares the account database.
     let app = Arc::new(App::new(config.clone(), db, vec![account], keys, admin, db::now()));
+
+    // Scheduled messages (every account).
+    schedule::spawn(app.clone(), shutdown.clone());
 
     // Periodic limiter cleanup.
     {
@@ -513,6 +529,45 @@ fn groups(config: Config, state: &str) -> Result<()> {
         println!("Group chat access: {}", if on { "ON" } else { "OFF" });
         Ok(())
     })
+}
+
+fn unread(config: Config, limit: i64, as_json: bool) -> Result<()> {
+    let secrets = config.secrets()?;
+    let keys = Keys::derive(&secrets.db_key);
+    let db = open_db(&config, &keys)?;
+    let o = db.with(|c| readsync::overview(c, limit.max(1)))?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&o)?);
+        return Ok(());
+    }
+    let ts = |t: Option<i64>| t.map(mcp::fmt_ts).unwrap_or_else(|| "-".into());
+    println!("{} chat(s) with {} unread message(s)\n", o.unread_chats, o.unread_messages);
+    println!("{:<34} {:>6}  {:<24} {:<24} name", "chat", "unread", "oldest unread", "read on phone up to");
+    for c in &o.chats {
+        println!(
+            "{:<34} {:>6}  {:<24} {:<24} {}",
+            c.jid,
+            c.unread,
+            ts(c.oldest_unread_at),
+            ts(c.read_until),
+            c.name.as_deref().unwrap_or("")
+        );
+    }
+    println!("\nRead sync:");
+    println!("  reads waiting for their message: {}", o.markers_waiting);
+    println!("  reads known by message id:       {}", o.markers_applied);
+    println!("  event counters:                  {}", o.counters);
+    for (label, v) in [
+        ("last read receipt from the phone", &o.last_self_receipt),
+        ("last chat read/unread (app state)", &o.last_app_state_read),
+        ("last app-state sync failure", &o.last_app_state_failure),
+    ] {
+        match v {
+            Some(v) => println!("  {label}: {} {}", ts(v["at"].as_i64()), v),
+            None => println!("  {label}: never"),
+        }
+    }
+    Ok(())
 }
 
 fn allowlist(config: Config, action: AllowlistCmd) -> Result<()> {
