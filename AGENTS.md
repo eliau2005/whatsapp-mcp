@@ -17,6 +17,7 @@ before any commit. Tests run offline: WhatsApp is never contacted in tests.
 | `src/oauth.rs` | OAuth 2.1 (DCR, PKCE, password+TOTP consent). |
 | `src/web.rs` | Router, `/health`, signed media URLs. |
 | `src/untrusted.rs` | Wrapping of third-party text for the model. |
+| `src/insights.rs` | Analysis tools' logic and rendering (`awaiting_reply`, `chat_stats`, `chat_digest`, summaries); their SQL is in `src/db/insights.rs`. Multi-chat reads filter through `ChatScope` (built by `WhatsAppMcp::read_scope`). |
 | `src/http_tests.rs` | In-process end-to-end tests (OAuth -> MCP tool calls). |
 
 ## Rules

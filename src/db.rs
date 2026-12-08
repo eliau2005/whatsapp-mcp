@@ -10,6 +10,8 @@ use serde::Serialize;
 
 use crate::crypto::{Key32, sqlcipher_key_pragma};
 
+pub mod insights;
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
@@ -180,6 +182,41 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX lid_map_pn ON lid_map(pn);
     ALTER TABLE messages ADD COLUMN wire_chat_jid TEXT;
     ALTER TABLE messages ADD COLUMN wire_sender_jid TEXT;
+    "#,
+    r#"
+    -- insights: indexes for awaiting_reply / chat_stats / chat_digest, stored summaries
+    CREATE INDEX messages_chat_dir_ts ON messages(chat_jid, from_me, ts);
+    CREATE INDEX messages_ts ON messages(ts);
+
+    CREATE TABLE summaries (
+        id INTEGER PRIMARY KEY,
+        chat_jid TEXT,
+        period_from INTEGER,
+        period_to INTEGER,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        tags TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        created_by TEXT NOT NULL
+    );
+    CREATE INDEX summaries_chat ON summaries(chat_jid, created_at);
+    CREATE INDEX summaries_created ON summaries(created_at);
+    CREATE VIRTUAL TABLE summaries_fts USING fts5(
+        title, body, tags,
+        content='summaries', content_rowid='id',
+        tokenize='unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER summaries_ai AFTER INSERT ON summaries BEGIN
+        INSERT INTO summaries_fts(rowid, title, body, tags) VALUES (new.id, new.title, new.body, new.tags);
+    END;
+    CREATE TRIGGER summaries_ad AFTER DELETE ON summaries BEGIN
+        INSERT INTO summaries_fts(summaries_fts, rowid, title, body, tags) VALUES ('delete', old.id, old.title, old.body, old.tags);
+    END;
+    CREATE TRIGGER summaries_au AFTER UPDATE ON summaries BEGIN
+        INSERT INTO summaries_fts(summaries_fts, rowid, title, body, tags) VALUES ('delete', old.id, old.title, old.body, old.tags);
+        INSERT INTO summaries_fts(rowid, title, body, tags) VALUES (new.id, new.title, new.body, new.tags);
+    END;
     "#,
 ];
 

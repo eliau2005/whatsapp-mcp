@@ -53,6 +53,8 @@ base64 = "0.23"
 hex = "0.4"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+# Time zones for insights (local day/hour buckets); tzdb bundled so distroless images work.
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 url = "2.5"
 mime_guess = "2"
 infer = "0.22"

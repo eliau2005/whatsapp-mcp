@@ -8,6 +8,7 @@ mod control;
 mod crypto;
 mod db;
 mod ident;
+mod insights;
 mod mcp;
 mod media;
 mod oauth;

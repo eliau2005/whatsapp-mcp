@@ -101,13 +101,22 @@ Run it as an unprivileged user (e.g. a systemd unit with `User=whatsapp-mcp`, `D
 | Tool | What it does |
 |---|---|
 | `list_chats` | Chats by recency with unread counts and last-message preview; filter by name/number, unread, archived. |
-| `read_chat` | Messages of one chat (oldest first), paging with `before` / `after`. |
+| `read_chat` | Messages of one chat (oldest first), paging back with the returned `cursor` (exact, never skips messages sharing a timestamp) or `before` / `after`. |
 | `search_messages` | FTS5 full-text search (diacritics-insensitive, `prefix*`), optionally per chat and time range. |
 | `search_contacts` | Contacts and chats by name or phone number. Returns JIDs for the other tools. |
 | `send_message` | Send text, optionally as a reply to a message. |
 | `send_file` | Send an image / video / audio / document given as **base64** or a **URL**. URL fetching is SSRF-protected. |
 | `download_media` | **Images** come back directly as image content. Other files come back as a **signed URL** valid for `media.signed_url_ttl_secs` (default 5 min). |
 | `mark_read` | Send read receipts for specific messages or everything unread in a chat. **Disabled by default** (`policy.allow_mark_read`): the tool isn't offered to Claude unless you enable it, so reading chats through Claude never turns your blue ticks on. |
+| `awaiting_reply` | "What's waiting for me?" in one call: chats where the other side wrote after your last message and has waited longer than `older_than` (default `1h`), longest wait first, with waiting time, number of their messages, unread state and an excerpt of their last message. Direct chats by default; `include_groups` adds groups where someone replied to one of your messages or @mentioned your number. Checks every account the connection can use unless `account` is given. |
+| `chat_stats` | Server-side statistics as a compact table: incoming/outgoing counts and your and their response times (median / avg / p90, measured at turn changes in direct chats, gaps over `max_gap` ignored), grouped by `chat` (top chats), `day`, `week`, `month`, `hour_of_day` or `weekday`; filters for chat, date range and direct/group. Buckets use `insights.timezone`. |
+| `chat_digest` | Large-volume reading: one chat or all chats in a date range, one line per message (`HH:MM sender: text`, markers such as `[image]`, `[voice 12s: transcript]`, `[reply to me: …]`), one untrusted block per chat, limited to a character budget per page (`insights.digest_default_chars`, max `insights.digest_max_chars`) with an opaque cursor to continue deterministically. |
+| `save_summary` | Store a summary Claude wrote (chat optional, period, title, text, tags) in the account's encrypted database, so later conversations can reuse it. Audited. |
+| `get_summaries` | Find stored summaries by chat, period overlap, tags or full-text query. Each is returned as untrusted data marked "summary written by Claude on <date> from WhatsApp content". The dashboard lists them read-only at `/admin/summaries`. |
+
+Times in the analysis tools (`awaiting_reply`, `chat_stats`, `chat_digest`) are shown in
+`insights.timezone`; their date arguments accept `YYYY-MM-DD[ HH:MM]` in that zone, ISO 8601, unix
+seconds or an age such as `7d`.
 
 Recipients can be given as `+15551234567`, `15551234567`, or a JID (`...@s.whatsapp.net`, `...@g.us`,
 `...@lid`).
