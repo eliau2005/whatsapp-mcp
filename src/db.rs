@@ -194,6 +194,18 @@ impl Db {
             conn: Arc::new(Mutex::new(conn)),
         };
         db.migrate()?;
+        db.with(|c| {
+            if kv_get(c, "unread_state_version")?.as_deref() != Some("2") {
+                let tx = c.transaction()?;
+                let fixed = normalize_unread_state(&tx)?;
+                kv_set(&tx, "unread_state_version", "2")?;
+                tx.commit()?;
+                if fixed > 0 {
+                    tracing::info!(chats = fixed, "repaired unread state");
+                }
+            }
+            Ok(())
+        })?;
         Ok(db)
     }
 
@@ -396,6 +408,9 @@ pub struct ChatRow {
     pub last_message_preview: Option<String>,
     pub unread_count: i64,
     pub archived: bool,
+    /// Whether the latest stored message was sent by the account owner
+    /// (`None` when the chat has no stored messages).
+    pub last_from_me: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -456,39 +471,44 @@ pub fn insert_message(conn: &Connection, m: &NewMessage) -> Result<Option<i64>> 
         return Ok(None);
     }
     let rowid = conn.last_insert_rowid();
-    {
-        let preview = preview_of(m);
-        let unread_inc = i64::from(!m.from_me && !m.is_read && m.source != "history");
+    // Replying (from any of the owner's devices) means everything before was read.
+    if m.from_me && m.source != "history" {
         conn.execute(
-            "INSERT INTO chats (jid, is_group, last_message_at, last_message_preview, unread_count, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(jid) DO UPDATE SET
-                last_message_preview = CASE WHEN excluded.last_message_at >= COALESCE(chats.last_message_at, 0)
-                    THEN excluded.last_message_preview ELSE chats.last_message_preview END,
-                last_message_at = MAX(COALESCE(chats.last_message_at, 0), excluded.last_message_at),
-                unread_count = chats.unread_count + ?5,
-                updated_at = excluded.updated_at",
-            params![
-                m.chat_jid,
-                m.chat_jid.ends_with("@g.us"),
-                m.ts,
-                preview,
-                unread_inc,
-                now()
-            ],
+            "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND from_me = 0 AND is_read = 0 AND ts <= ?2",
+            params![m.chat_jid, m.ts],
         )?;
     }
+    conn.execute(
+        "INSERT INTO chats (jid, is_group, last_message_at, last_message_preview, unread_count, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5)
+         ON CONFLICT(jid) DO UPDATE SET
+            last_message_preview = CASE WHEN excluded.last_message_at >= COALESCE(chats.last_message_at, 0)
+                THEN excluded.last_message_preview ELSE chats.last_message_preview END,
+            last_message_at = MAX(COALESCE(chats.last_message_at, 0), excluded.last_message_at),
+            updated_at = excluded.updated_at",
+        params![m.chat_jid, m.chat_jid.ends_with("@g.us"), m.ts, preview_of(m), now()],
+    )?;
+    recompute_unread(conn, &m.chat_jid)?;
     Ok(Some(rowid))
 }
 
 fn preview_of(m: &NewMessage) -> String {
-    let body = m.text.as_deref().unwrap_or("");
-    let mut p = if m.kind == "text" {
+    preview_text(&m.kind, m.text.as_deref(), false)
+}
+
+pub fn preview_text(kind: &str, text: Option<&str>, deleted: bool) -> String {
+    if deleted {
+        return "(message deleted)".into();
+    }
+    let body = text.unwrap_or("");
+    let mut p = if kind == "reaction" {
+        format!("[reaction {body}]")
+    } else if kind == "text" {
         body.to_string()
     } else if body.is_empty() {
-        format!("[{}]", m.kind)
+        format!("[{kind}]")
     } else {
-        format!("[{}] {}", m.kind, body)
+        format!("[{kind}] {body}")
     };
     if p.chars().count() > 120 {
         p = p.chars().take(119).collect::<String>() + "…";
@@ -614,7 +634,7 @@ pub fn record_lid_mapping(conn: &Connection, lid_user: &str, pn_user: &str) -> R
                 last_message_preview = CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0)
                     THEN excluded.last_message_preview ELSE chats.last_message_preview END,
                 last_message_at = NULLIF(MAX(COALESCE(chats.last_message_at, 0), COALESCE(excluded.last_message_at, 0)), 0),
-                unread_count = chats.unread_count + excluded.unread_count,
+                unread_count = 0,
                 archived = MIN(chats.archived, excluded.archived),
                 updated_at = excluded.updated_at",
             params![lid, pn, now()],
@@ -622,6 +642,7 @@ pub fn record_lid_mapping(conn: &Connection, lid_user: &str, pn_user: &str) -> R
         conn.execute("DELETE FROM chats WHERE jid = ?1", params![lid])?;
     }
     conn.execute("UPDATE chats SET pn_jid = ?2 WHERE pn_jid = ?1", params![lid, pn])?;
+    recompute_unread(conn, &pn)?;
 
     // Contact: one row per person, keyed by the phone number.
     conn.execute(
@@ -648,6 +669,18 @@ pub fn record_lid_mapping(conn: &Connection, lid_user: &str, pn_user: &str) -> R
     conn.execute("UPDATE OR IGNORE allowlist SET jid = ?2 WHERE jid = ?1", params![lid, pn])?;
     conn.execute("DELETE FROM allowlist WHERE jid = ?1", params![lid])?;
     Ok(moved)
+}
+
+/// Group chats with messages but no known subject.
+pub fn unnamed_groups(conn: &Connection, limit: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT jid FROM chats WHERE is_group = 1 AND (name IS NULL OR name = '') AND last_message_at IS NOT NULL
+         ORDER BY last_message_at DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
 }
 
 /// LID JIDs still stored without a known phone number.
@@ -761,16 +794,42 @@ fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
+/// Chat summary: saved name, else the person's own WhatsApp (push) name taken
+/// from their messages; preview and direction from the latest stored message.
+const CHAT_SELECT: &str = "SELECT c.jid,
+        COALESCE(c.name, ct.full_name, ct.first_name, ct.business_name, ct.push_name,
+                 ctp.full_name, ctp.first_name, ctp.business_name, ctp.push_name,
+                 CASE WHEN c.is_group = 0 THEN (
+                     SELECT s.sender_name FROM messages s
+                     WHERE s.chat_jid = c.jid AND s.from_me = 0 AND s.sender_name IS NOT NULL AND s.sender_name != ''
+                     ORDER BY s.ts DESC LIMIT 1) END),
+        c.is_group, c.pn_jid, c.last_message_at, c.last_message_preview, c.unread_count, c.archived,
+        lm.kind, lm.text, lm.from_me, lm.deleted
+     FROM chats c
+     LEFT JOIN contacts ct ON ct.jid = c.jid
+     LEFT JOIN contacts ctp ON ctp.jid = c.pn_jid
+     LEFT JOIN messages lm ON lm.rowid = (
+         SELECT x.rowid FROM messages x WHERE x.chat_jid = c.jid ORDER BY x.ts DESC, x.rowid DESC LIMIT 1)";
+
 fn chat_from_row(r: &Row<'_>) -> rusqlite::Result<ChatRow> {
+    let stored_preview: Option<String> = r.get(5)?;
+    let kind: Option<String> = r.get(8)?;
+    let text: Option<String> = r.get(9)?;
+    let deleted: Option<bool> = r.get(11)?;
+    let preview = match kind {
+        Some(k) => Some(preview_text(&k, text.as_deref(), deleted.unwrap_or(false))),
+        None => stored_preview,
+    };
     Ok(ChatRow {
         jid: r.get(0)?,
         name: r.get(1)?,
         is_group: r.get(2)?,
         pn_jid: r.get(3)?,
         last_message_at: r.get(4)?,
-        last_message_preview: r.get(5)?,
+        last_message_preview: preview,
         unread_count: r.get(6)?,
         archived: r.get(7)?,
+        last_from_me: r.get(10)?,
     })
 }
 
@@ -785,25 +844,21 @@ pub fn list_chats(
     offset: i64,
 ) -> Result<Vec<ChatRow>> {
     let like = query.map(|q| format!("%{}%", escape_like(q.trim())));
-    let mut stmt = conn.prepare(
-        "SELECT c.jid,
-                COALESCE(c.name, ct.full_name, ct.first_name, ct.business_name, ct.push_name,
-                         ctp.full_name, ctp.first_name, ctp.business_name, ctp.push_name),
-                c.is_group, c.pn_jid, c.last_message_at, c.last_message_preview, c.unread_count, c.archived
-         FROM chats c
-         LEFT JOIN contacts ct ON ct.jid = c.jid
-         LEFT JOIN contacts ctp ON ctp.jid = c.pn_jid
+    let mut stmt = conn.prepare(&format!(
+        "{CHAT_SELECT}
          WHERE (?1 IS NULL OR c.name LIKE ?1 ESCAPE '\\' OR ct.full_name LIKE ?1 ESCAPE '\\'
                 OR ct.push_name LIKE ?1 ESCAPE '\\' OR ctp.full_name LIKE ?1 ESCAPE '\\'
                 OR ctp.push_name LIKE ?1 ESCAPE '\\' OR c.jid LIKE ?1 ESCAPE '\\'
-                OR c.pn_jid LIKE ?1 ESCAPE '\\')
+                OR c.pn_jid LIKE ?1 ESCAPE '\\'
+                OR (c.is_group = 0 AND EXISTS (SELECT 1 FROM messages s WHERE s.chat_jid = c.jid
+                    AND s.from_me = 0 AND s.sender_name LIKE ?1 ESCAPE '\\')))
            AND (?2 = 0 OR c.unread_count > 0)
            AND (?3 = 1 OR c.archived = 0)
            AND (?6 = 1 OR c.is_group = 0)
            AND c.last_message_at IS NOT NULL
          ORDER BY c.last_message_at DESC
-         LIMIT ?4 OFFSET ?5",
-    )?;
+         LIMIT ?4 OFFSET ?5"
+    ))?;
     let rows = stmt
         .query_map(
             params![like, unread_only, include_archived, limit, offset, include_groups],
@@ -817,15 +872,7 @@ pub fn get_chat(conn: &Connection, jid: &str) -> Result<Option<ChatRow>> {
     let jid = &canonical_jid(conn, jid)?;
     Ok(conn
         .query_row(
-            "SELECT c.jid,
-                    COALESCE(c.name, ct.full_name, ct.first_name, ct.business_name, ct.push_name,
-                             ctp.full_name, ctp.first_name, ctp.business_name, ctp.push_name),
-                    c.is_group, c.pn_jid, c.last_message_at, c.last_message_preview, c.unread_count, c.archived
-             FROM chats c
-             LEFT JOIN contacts ct ON ct.jid = c.jid
-             LEFT JOIN contacts ctp ON ctp.jid = c.pn_jid
-             WHERE c.jid = ?1 OR c.pn_jid = ?1
-             ORDER BY (c.jid = ?1) DESC LIMIT 1",
+            &format!("{CHAT_SELECT} WHERE c.jid = ?1 OR c.pn_jid = ?1 ORDER BY (c.jid = ?1) DESC LIMIT 1"),
             params![jid],
             chat_from_row,
         )
@@ -957,22 +1004,136 @@ pub fn unread_incoming(conn: &Connection, chat_jid: &str, limit: i64) -> Result<
     Ok(rows)
 }
 
+/// A chat's unread count is always the number of unread incoming messages.
+pub fn recompute_unread(conn: &Connection, chat_jid: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE chats SET unread_count = (
+             SELECT count(*) FROM messages WHERE chat_jid = ?1 AND from_me = 0 AND is_read = 0)
+         WHERE jid = ?1",
+        params![chat_jid],
+    )?;
+    Ok(())
+}
+
+/// Mark specific messages read (read receipts from the owner's other devices).
 pub fn mark_read(conn: &Connection, chat_jid: &str, ids: &[String]) -> Result<()> {
+    let chat_jid = &canonical_jid(conn, chat_jid)?;
     for id in ids {
         conn.execute(
             "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND id = ?2",
             params![chat_jid, id],
         )?;
     }
-    let remaining: i64 = conn.query_row(
-        "SELECT count(*) FROM messages WHERE chat_jid = ?1 AND from_me = 0 AND is_read = 0 AND source != 'history'",
+    recompute_unread(conn, chat_jid)
+}
+
+/// Mark messages read by id when the chat is unknown (a receipt may name the
+/// chat in either LID or phone-number form, or only the message ids).
+pub fn mark_ids_read_anywhere(conn: &Connection, chat_hint: &str, ids: &[String]) -> Result<usize> {
+    let chat = canonical_jid(conn, chat_hint)?;
+    let mut changed = 0;
+    let mut chats = std::collections::BTreeSet::new();
+    for id in ids {
+        let mut stmt = conn.prepare(
+            "SELECT chat_jid FROM messages WHERE id = ?1 AND from_me = 0 AND (chat_jid = ?2 OR wire_chat_jid = ?3)",
+        )?;
+        let found = stmt
+            .query_map(params![id, chat, chat_hint], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for c in found {
+            changed += conn.execute(
+                "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND id = ?2 AND is_read = 0",
+                params![c, id],
+            )?;
+            chats.insert(c);
+        }
+    }
+    for c in chats {
+        recompute_unread(conn, &c)?;
+    }
+    Ok(changed)
+}
+
+/// Apply an unread count reported by WhatsApp (history sync / "mark as
+/// unread"): the latest `n` incoming messages after the owner's last reply
+/// become unread, everything older read.
+pub fn apply_unread_count(conn: &Connection, chat_jid: &str, n: i64) -> Result<()> {
+    let chat_jid = &canonical_jid(conn, chat_jid)?;
+    let last_reply: i64 = conn.query_row(
+        "SELECT COALESCE(max(ts), 0) FROM messages WHERE chat_jid = ?1 AND from_me = 1",
         params![chat_jid],
         |r| r.get(0),
     )?;
     conn.execute(
-        "UPDATE chats SET unread_count = ?2 WHERE jid = ?1",
-        params![chat_jid, remaining],
+        "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND from_me = 0 AND is_read = 0",
+        params![chat_jid],
     )?;
+    if n > 0 {
+        conn.execute(
+            "UPDATE messages SET is_read = 0 WHERE rowid IN (
+                 SELECT rowid FROM messages WHERE chat_jid = ?1 AND from_me = 0 AND ts > ?2
+                 ORDER BY ts DESC, rowid DESC LIMIT ?3)",
+            params![chat_jid, last_reply, n],
+        )?;
+    }
+    recompute_unread(conn, chat_jid)
+}
+
+/// One-time repair of unread state stored by earlier versions (a counter that
+/// was never reset by replies or reads on other devices).
+pub fn normalize_unread_state(conn: &Connection) -> Result<usize> {
+    let chats: Vec<(String, i64)> = {
+        let mut stmt = conn.prepare("SELECT jid, unread_count FROM chats")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut fixed = 0;
+    for (jid, stored) in chats {
+        // Messages answered by the owner are read.
+        conn.execute(
+            "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND from_me = 0 AND is_read = 0
+               AND ts <= (SELECT COALESCE(max(ts), 0) FROM messages WHERE chat_jid = ?1 AND from_me = 1)",
+            params![jid],
+        )?;
+        let flagged: i64 = conn.query_row(
+            "SELECT count(*) FROM messages WHERE chat_jid = ?1 AND from_me = 0 AND is_read = 0",
+            params![jid],
+            |r| r.get(0),
+        )?;
+        let last_from_me: Option<bool> = conn
+            .query_row(
+                "SELECT from_me FROM messages WHERE chat_jid = ?1 ORDER BY ts DESC, rowid DESC LIMIT 1",
+                params![jid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        // A count that only came from history sync becomes per-message flags,
+        // unless the owner has replied since.
+        if stored > flagged && last_from_me == Some(false) {
+            apply_unread_count(conn, &jid, stored)?;
+        } else {
+            recompute_unread(conn, &jid)?;
+        }
+        let now_count: i64 =
+            conn.query_row("SELECT unread_count FROM chats WHERE jid = ?1", params![jid], |r| r.get(0))?;
+        if now_count != stored {
+            fixed += 1;
+        }
+    }
+    Ok(fixed)
+}
+
+/// WhatsApp "mark as unread" from another device.
+pub fn mark_chat_unread_local(conn: &Connection, chat_jid: &str) -> Result<()> {
+    let chat_jid = &canonical_jid(conn, chat_jid)?;
+    let unread: i64 = conn.query_row(
+        "SELECT count(*) FROM messages WHERE chat_jid = ?1 AND from_me = 0 AND is_read = 0",
+        params![chat_jid],
+        |r| r.get(0),
+    )?;
+    if unread == 0 {
+        apply_unread_count(conn, chat_jid, 1)?;
+    }
     Ok(())
 }
 
@@ -1337,10 +1498,9 @@ mod tests {
             assert!(insert_message(c, &msg("1@s.whatsapp.net", "B", "world", 20, true))?.is_some());
             let chats = list_chats(c, None, false, false, true, 10, 0)?;
             assert_eq!(chats.len(), 1);
-            assert_eq!(chats[0].unread_count, 1);
+            assert_eq!(chats[0].unread_count, 0, "replying marks earlier messages read");
             assert_eq!(chats[0].last_message_preview.as_deref(), Some("world"));
-            mark_read(c, "1@s.whatsapp.net", &["A".into()])?;
-            assert_eq!(get_chat(c, "1@s.whatsapp.net")?.unwrap().unread_count, 0);
+            assert_eq!(chats[0].last_from_me, Some(true));
             Ok(())
         })
         .unwrap();
@@ -1424,7 +1584,7 @@ mod tests {
             let dm = get_chat(c, PN)?.unwrap();
             assert_eq!(dm.jid, PN);
             assert_eq!(dm.name.as_deref(), Some("Dana L"));
-            assert_eq!(dm.unread_count, 4);
+            assert_eq!(dm.unread_count, 3, "unread = distinct unread incoming messages");
             let rows = read_chat(c, PN, None, None, 10)?;
             let ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
             assert_eq!(ids, ["L1", "DUP", "P1"]);
@@ -1457,6 +1617,101 @@ mod tests {
             assert_eq!(list_chats(c, None, false, false, true, 10, 0)?.len(), 2);
             // Idempotent.
             assert_eq!(record_lid_mapping(c, "123456789012345", "972500000001")?, 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn unread_state_follows_all_devices() {
+        const C: &str = "972500000002@s.whatsapp.net";
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            for (i, ts) in [(1, 10), (2, 11), (3, 12)] {
+                insert_message(c, &msg(C, &format!("I{i}"), "hi", ts, false))?;
+            }
+            assert_eq!(get_chat(c, C)?.unwrap().unread_count, 3);
+            assert_eq!(list_chats(c, None, true, false, true, 10, 0)?.len(), 1);
+
+            // Read on the phone: read-self receipt for two of them.
+            assert_eq!(mark_ids_read_anywhere(c, C, &["I1".into(), "I2".into()])?, 2);
+            assert_eq!(get_chat(c, C)?.unwrap().unread_count, 1);
+
+            // A reply from any device clears everything before it.
+            insert_message(c, &msg(C, "ME1", "on my way", 13, true))?;
+            let chat = get_chat(c, C)?.unwrap();
+            assert_eq!(chat.unread_count, 0);
+            assert_eq!(chat.last_from_me, Some(true));
+            assert!(list_chats(c, None, true, false, true, 10, 0)?.is_empty());
+
+            // New incoming message after the reply is unread again.
+            insert_message(c, &msg(C, "I4", "thanks", 14, false))?;
+            assert_eq!(get_chat(c, C)?.unwrap().unread_count, 1);
+            assert_eq!(get_chat(c, C)?.unwrap().last_from_me, Some(false));
+
+            // App-state sync: chat read elsewhere, then marked unread elsewhere.
+            mark_chat_read_local(c, C)?;
+            assert_eq!(get_chat(c, C)?.unwrap().unread_count, 0);
+            mark_chat_unread_local(c, C)?;
+            assert_eq!(get_chat(c, C)?.unwrap().unread_count, 1);
+
+            // History counts become per-message flags after the last reply only.
+            apply_unread_count(c, C, 5)?;
+            assert_eq!(get_chat(c, C)?.unwrap().unread_count, 1, "only messages after my reply can be unread");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn normalization_repairs_stale_counters() {
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            // Stale state from an older version: counter 13, but the owner replied last.
+            insert_message(c, &msg("1@s.whatsapp.net", "A", "q", 10, false))?;
+            insert_message(c, &NewMessage { source: "history".into(), ..msg("1@s.whatsapp.net", "B", "answer", 20, true) })?;
+            c.execute("UPDATE messages SET is_read = 0 WHERE id = 'A'", [])?;
+            c.execute("UPDATE chats SET unread_count = 13 WHERE jid = '1@s.whatsapp.net'", [])?;
+            // A history-only count on a chat whose last message is incoming.
+            for (id, ts) in [("H1", 1), ("H2", 2), ("H3", 3)] {
+                insert_message(c, &NewMessage { is_read: true, source: "history".into(), ..msg("2@s.whatsapp.net", id, "x", ts, false) })?;
+            }
+            c.execute("UPDATE chats SET unread_count = 2 WHERE jid = '2@s.whatsapp.net'", [])?;
+
+            normalize_unread_state(c)?;
+            assert_eq!(get_chat(c, "1@s.whatsapp.net")?.unwrap().unread_count, 0);
+            assert_eq!(get_chat(c, "2@s.whatsapp.net")?.unwrap().unread_count, 2);
+            let unread: Vec<_> = unread_incoming(c, "2@s.whatsapp.net", 10)?.into_iter().map(|m| m.id).collect();
+            assert_eq!(unread, ["H3", "H2"], "the latest two are the unread ones");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn names_fall_back_to_push_name_and_previews_to_latest_message() {
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            // Chat meta from history claims activity newer than any stored message.
+            set_chat_meta(c, "3@s.whatsapp.net", None, Some(false), Some(500))?;
+            insert_message(c, &NewMessage { sender_name: Some("Adir".into()), ..msg("3@s.whatsapp.net", "T", "hey", 10, false) })?;
+            insert_message(c, &NewMessage { kind: "reaction".into(), text: Some("👍".into()), sender_name: None, ..msg("3@s.whatsapp.net", "R", "", 20, false) })?;
+            let chat = get_chat(c, "3@s.whatsapp.net")?.unwrap();
+            assert_eq!(chat.name.as_deref(), Some("Adir"), "push name from their messages");
+            assert_eq!(chat.last_message_preview.as_deref(), Some("[reaction 👍]"));
+            assert_eq!(list_chats(c, Some("adir"), false, false, true, 10, 0)?.len(), 1, "searchable by push name");
+
+            insert_message(c, &NewMessage { kind: "sticker".into(), text: None, ..msg("3@s.whatsapp.net", "S", "", 30, false) })?;
+            assert_eq!(get_chat(c, "3@s.whatsapp.net")?.unwrap().last_message_preview.as_deref(), Some("[sticker]"));
+            apply_revoke(c, "3@s.whatsapp.net", "S")?;
+            assert_eq!(get_chat(c, "3@s.whatsapp.net")?.unwrap().last_message_preview.as_deref(), Some("(message deleted)"));
+
+            // A saved contact name wins; groups never take a sender's name.
+            upsert_contact(c, &ContactUpdate { jid: "3@s.whatsapp.net".into(), full_name: Some("Adir Hankin".into()), ..Default::default() })?;
+            assert_eq!(get_chat(c, "3@s.whatsapp.net")?.unwrap().name.as_deref(), Some("Adir Hankin"));
+            insert_message(c, &NewMessage { sender_name: Some("Someone".into()), ..msg("120363000000000005@g.us", "G", "x", 40, false) })?;
+            assert_eq!(get_chat(c, "120363000000000005@g.us")?.unwrap().name, None);
+            assert_eq!(unnamed_groups(c, 10)?, vec!["120363000000000005@g.us".to_string()]);
             Ok(())
         })
         .unwrap();

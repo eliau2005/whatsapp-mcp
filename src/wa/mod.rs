@@ -1084,9 +1084,25 @@ impl Inner {
                 self.db.call(move |c| db::upsert_contact(c, &up)).await?;
             }
             Event::MarkChatAsReadUpdate(u) => {
-                if u.action.read == Some(true) {
-                    let jid = u.jid.to_non_ad_string();
-                    self.db.call(move |c| db::mark_chat_read_local(c, &jid)).await?;
+                // App-state sync: the owner marked the chat read/unread on another device.
+                let jid = u.jid.to_non_ad_string();
+                match u.action.read {
+                    Some(true) => self.db.call(move |c| db::mark_chat_read_local(c, &jid)).await?,
+                    Some(false) => self.db.call(move |c| db::mark_chat_unread_local(c, &jid)).await?,
+                    None => {}
+                }
+            }
+            Event::Receipt(r) => {
+                // "read-self": the owner read these messages on another device.
+                use whatsapp_rust::wacore::types::presence::ReceiptType;
+                if matches!(r.r#type, ReceiptType::ReadSelf | ReceiptType::PlayedSelf) {
+                    let chat = r.source.chat.to_non_ad_string();
+                    let ids: Vec<String> = r.message_ids.iter().map(|i| i.to_string()).collect();
+                    let n = self
+                        .db
+                        .call(move |c| db::mark_ids_read_anywhere(c, &chat, &ids))
+                        .await?;
+                    tracing::debug!(marked = n, "read on another device");
                 }
             }
             Event::ArchiveUpdate(u) => {
@@ -1158,6 +1174,11 @@ impl Inner {
             }
             if total > 0 {
                 tracing::info!(unmapped = total, resolved, "LID identity backfill finished");
+            }
+            // Fetch subjects of groups we only know by id.
+            let groups = self.db.call(|c| db::unnamed_groups(c, 50)).await.unwrap_or_default();
+            for g in groups {
+                self.clone().maybe_fetch_group_name(g, false);
             }
             self.lid_backfill_running.store(false, Ordering::SeqCst);
         });
@@ -1330,8 +1351,8 @@ impl Inner {
                 for (jid, name) in &batch.chat_names {
                     db::upsert_chat_name(&tx, jid, name)?;
                 }
-                for (jid, unread, archived, ts) in &batch.chat_meta {
-                    db::set_chat_meta(&tx, jid, *unread, *archived, *ts)?;
+                for (jid, _unread, archived, ts) in &batch.chat_meta {
+                    db::set_chat_meta(&tx, jid, None, *archived, *ts)?;
                 }
                 for c in &batch.contacts {
                     db::upsert_contact(&tx, c)?;
@@ -1342,6 +1363,12 @@ impl Inner {
                         && m.media_status.as_deref() == Some("pending")
                     {
                         pending.push(rowid);
+                    }
+                }
+                // WhatsApp's unread counts, applied once the messages exist.
+                for (jid, unread, _, _) in &batch.chat_meta {
+                    if let Some(n) = unread {
+                        db::apply_unread_count(&tx, jid, *n)?;
                     }
                 }
                 tx.commit()?;
