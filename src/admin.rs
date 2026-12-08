@@ -1,6 +1,6 @@
 //! Admin dashboard (`/admin`): login with password + TOTP, WhatsApp pairing,
 //! group-chat access switch, approvals for sends to new numbers, allowlist,
-//! audit log and connected OAuth clients.
+//! audit log, connected OAuth clients and custom chat tags.
 
 use std::fmt::Write as _;
 
@@ -42,6 +42,7 @@ pub fn routes() -> Router<SharedApp> {
         .route("/admin/audit", get(audit))
         .route("/admin/clients", get(clients))
         .route("/admin/clients/{id}/revoke", post(revoke_client))
+        .route("/admin/labels", get(labels).post(labels_post))
 }
 
 struct Session {
@@ -95,7 +96,7 @@ fn no_account() -> Response {
 
 fn nav(csrf: &str) -> String {
     format!(
-        r#"<nav class=card><a href="/admin">Status</a><a href="/admin/approvals">Approvals</a><a href="/admin/allowlist">Allowlist</a><a href="/admin/audit">Audit log</a><a href="/admin/clients">Connected apps</a>
+        r#"<nav class=card><a href="/admin">Status</a><a href="/admin/approvals">Approvals</a><a href="/admin/allowlist">Allowlist</a><a href="/admin/labels">Labels</a><a href="/admin/audit">Audit log</a><a href="/admin/clients">Connected apps</a>
 <form class=inline method=post action="/admin/logout"><input type=hidden name=csrf value="{csrf}"><button class=secondary>Sign out</button></form></nav>"#
     )
 }
@@ -424,6 +425,11 @@ async fn approvals(State(app): State<SharedApp>, headers: HeaderMap) -> Response
                 size,
                 caption.as_deref().map(|c| format!("<br>Caption: {}", esc(c))).unwrap_or_default()
             ),
+            Some(policy::Payload::Reaction { message_id, emoji }) => format!(
+                "Reaction {} to message <code>{}</code>",
+                if emoji.is_empty() { "removal".to_string() } else { esc(emoji) },
+                esc(message_id)
+            ),
             None => "(unreadable payload)".into(),
         };
         let _ = write!(
@@ -657,4 +663,136 @@ async fn revoke_client(
         })
         .await;
     Redirect::to("/admin/clients").into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Labels and custom tags
+// ---------------------------------------------------------------------------
+
+async fn labels(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
+    let Some(sess) = session(&app, &headers).await else {
+        return Redirect::to("/admin").into_response();
+    };
+    let rows = acct
+        .db
+        .call(|c| {
+            let mut out = Vec::new();
+            for l in db::list_labels(c, false)? {
+                let mut chats = Vec::new();
+                for jid in db::label_chats(c, l.id)? {
+                    let name = db::get_chat(c, &jid)?.and_then(|ch| ch.name);
+                    chats.push((jid, name));
+                }
+                out.push((l, chats));
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap_or_default();
+    let csrf = esc(&sess.csrf);
+    let mut body = nav(&csrf);
+    let _ = write!(
+        body,
+        r#"<div class=card><h1>Labels</h1><p class=muted>WhatsApp labels and chat lists are synced from your phone and can only be changed there. Custom tags live on this server only (never sent to WhatsApp); Claude can also set them with the <code>tag_chats</code> tool.</p>
+<form method=post action="/admin/labels"><input type=hidden name=csrf value="{csrf}"><input type=hidden name=action value=create>
+<label>New custom tag<input name=name required maxlength=60></label><button>Create</button></form>"#
+    );
+    for (l, chats) in rows {
+        let id = l.id;
+        let _ = write!(
+            body,
+            "<div class=card><h2>{} <span class=pill>{}</span></h2><p class=muted>id {id} · {} chat(s)</p>",
+            esc(&l.name),
+            if l.source == "custom" { "custom tag" } else { "WhatsApp" },
+            chats.len()
+        );
+        if !chats.is_empty() {
+            body.push_str("<table>");
+            for (jid, name) in &chats {
+                let _ = write!(
+                    body,
+                    "<tr><td>{}</td><td><code>{}</code></td><td>",
+                    esc(name.as_deref().unwrap_or("")),
+                    esc(&ident::display_phone(jid).unwrap_or_else(|| jid.clone()))
+                );
+                if l.source == "custom" {
+                    let _ = write!(
+                        body,
+                        r#"<form method=post action="/admin/labels"><input type=hidden name=csrf value="{csrf}"><input type=hidden name=action value=unassign><input type=hidden name=id value="{id}"><input type=hidden name=chat value="{}"><button class=secondary>Remove</button></form>"#,
+                        esc(jid)
+                    );
+                }
+                body.push_str("</td></tr>");
+            }
+            body.push_str("</table>");
+        }
+        if l.source == "custom" {
+            let _ = write!(
+                body,
+                r#"<div class=row><form method=post action="/admin/labels"><input type=hidden name=csrf value="{csrf}"><input type=hidden name=action value=assign><input type=hidden name=id value="{id}"><label>Add chat (phone number or JID)<input name=chat required></label><button>Add</button></form>
+<form method=post action="/admin/labels"><input type=hidden name=csrf value="{csrf}"><input type=hidden name=action value=rename><input type=hidden name=id value="{id}"><label>Rename<input name=name required maxlength=60 value="{name}"></label><button class=secondary>Rename</button></form>
+<form method=post action="/admin/labels"><input type=hidden name=csrf value="{csrf}"><input type=hidden name=action value=delete><input type=hidden name=id value="{id}"><button class=danger>Delete tag</button></form></div>"#,
+                name = esc(&l.name)
+            );
+        }
+        body.push_str("</div>");
+    }
+    body.push_str("</div>");
+    page("Labels", &body, None)
+}
+
+#[derive(Deserialize)]
+struct LabelForm {
+    csrf: String,
+    action: String,
+    id: Option<i64>,
+    name: Option<String>,
+    chat: Option<String>,
+}
+
+async fn labels_post(State(app): State<SharedApp>, headers: HeaderMap, Form(f): Form<LabelForm>) -> Response {
+    let Some(acct) = app.default_account() else {
+        return no_account();
+    };
+    if let Err(r) = authorized(&app, &headers, &f.csrf).await {
+        return r;
+    }
+    let chat = match f.chat.as_deref().map(ident::normalize_recipient).transpose() {
+        Ok(c) => c,
+        Err(e) => return message_page(&f.csrf, "Labels", &e.to_string(), false),
+    };
+    let chat = match chat {
+        Some(c) => Some(acct.wa.storage_chat_jid(&c).await),
+        None => None,
+    };
+    let (action, id, name) = (f.action.clone(), f.id, f.name.clone().unwrap_or_default());
+    let result = acct
+        .db
+        .call(move |c| {
+            let need_id = || id.ok_or_else(|| anyhow::anyhow!("missing label id"));
+            let need_chat = || chat.clone().ok_or_else(|| anyhow::anyhow!("missing chat"));
+            match action.as_str() {
+                "create" => {
+                    db::ensure_custom_label(c, &name)?;
+                }
+                "rename" => db::rename_custom_label(c, need_id()?, &name)?,
+                "delete" => db::delete_custom_label(c, need_id()?)?,
+                "assign" => {
+                    db::set_custom_tag(c, need_id()?, &need_chat()?, true)?;
+                }
+                "unassign" => {
+                    db::set_custom_tag(c, need_id()?, &need_chat()?, false)?;
+                }
+                _ => anyhow::bail!("unknown action"),
+            }
+            db::audit(c, "admin", &format!("label_{action}"), chat.as_deref(), None, "ok", &json!({ "label_id": id, "name": name }))
+        })
+        .await;
+    match result {
+        Ok(()) => Redirect::to("/admin/labels").into_response(),
+        Err(e) => message_page(&f.csrf, "Labels", &e.to_string(), false),
+    }
 }

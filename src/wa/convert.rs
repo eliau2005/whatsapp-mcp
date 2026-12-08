@@ -12,6 +12,9 @@ pub enum Extracted {
     Edit { target_id: String, new_text: String },
     /// "Delete for everyone" of an earlier message.
     Revoke { target_id: String },
+    /// Reaction to an earlier message (empty emoji = reaction removed). Stored
+    /// as an aggregate on the target, not as a message of its own.
+    Reaction { target_id: String, emoji: String },
     /// Protocol/housekeeping traffic with nothing to store.
     Ignore,
 }
@@ -201,18 +204,13 @@ pub fn extract(message: &wa::Message) -> Extracted {
         });
     }
     if let Some(r) = m.reaction_message.as_option() {
-        let target = r.key.as_option().and_then(|k| k.id.clone());
-        let emoji = r.text.clone().unwrap_or_default();
-        return Extracted::Message(Content {
-            kind: "reaction",
-            text: Some(if emoji.is_empty() {
-                "(reaction removed)".into()
-            } else {
-                emoji
-            }),
-            quoted_id: target,
-            media: None,
-        });
+        return match r.key.as_option().and_then(|k| k.id.clone()).filter(|id| !id.is_empty()) {
+            Some(target_id) => Extracted::Reaction {
+                target_id,
+                emoji: r.text.clone().unwrap_or_default().trim().to_string(),
+            },
+            None => Extracted::Ignore,
+        };
     }
     if let Some(poll) = m
         .poll_creation_message
@@ -395,6 +393,26 @@ mod tests {
             extract(&m),
             Extracted::Edit { target_id: "X1".into(), new_text: "fixed typo".into() }
         );
+    }
+
+    #[test]
+    fn reactions_are_not_messages() {
+        let mut m = wa::Message::default();
+        m.reaction_message = MessageField::some({
+            let mut r = wa::message::ReactionMessage::default();
+            r.key = MessageField::some({
+                let mut k = wa::MessageKey::default();
+                k.id = Some("T1".into());
+                k
+            });
+            r.text = Some("👍".into());
+            r
+        });
+        assert_eq!(extract(&m), Extracted::Reaction { target_id: "T1".into(), emoji: "👍".into() });
+        let mut r = m.reaction_message.take().unwrap();
+        r.text = Some(String::new());
+        m.reaction_message = MessageField::some(r);
+        assert_eq!(extract(&m), Extracted::Reaction { target_id: "T1".into(), emoji: String::new() });
     }
 
     #[test]

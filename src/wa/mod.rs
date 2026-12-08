@@ -90,6 +90,15 @@ pub struct QuoteRef {
     pub raw: Option<Vec<u8>>,
 }
 
+/// A stored message to react to, addressed as it was on the wire.
+#[derive(Debug, Clone)]
+pub struct ReactTarget {
+    pub id: String,
+    pub chat_wire: String,
+    pub sender_wire: Option<String>,
+    pub from_me: bool,
+}
+
 /// A file to send.
 pub struct OutgoingFile {
     pub data: Vec<u8>,
@@ -548,6 +557,45 @@ impl Wa {
             }
         }
         Ok(())
+    }
+
+    /// React to a stored message (`emoji` empty = remove my reaction) and
+    /// record the reaction locally. `to` is the chat as passed to the policy.
+    pub async fn send_reaction(&self, to: &str, target: ReactTarget, emoji: &str) -> Result<SentInfo> {
+        let client = self.connected_client()?;
+        let chat: Jid = target
+            .chat_wire
+            .parse()
+            .map_err(|e| anyhow!("invalid JID {}: {e:?}", target.chat_wire))?;
+        let sender: Option<Jid> = match (&target.sender_wire, target.from_me) {
+            (Some(s), false) => Some(s.parse().map_err(|e| anyhow!("invalid sender JID {s}: {e:?}"))?),
+            _ => None,
+        };
+        let id = whatsapp_rust::MessageId::new(&target.id).map_err(|e| anyhow!("invalid message id: {e:?}"))?;
+        let mref = whatsapp_rust::MessageRef::new(&chat, id, sender.as_ref(), target.from_me)
+            .map_err(|e| anyhow!("cannot address message {}: {e:?}", target.id))?;
+        let result = client
+            .send_reaction(&mref, emoji)
+            .await
+            .map_err(|e| anyhow!("sending the reaction failed: {e}"))?;
+        let storage = self.storage_chat_jid(to).await;
+        let ts = db::now();
+        let r = db::NewReaction {
+            chat_jid: storage.clone(),
+            target_id: target.id,
+            reactor_jid: None,
+            from_me: true,
+            reactor_name: None,
+            emoji: emoji.to_string(),
+            ts,
+            reaction_id: Some(result.message_id.to_string()),
+        };
+        self.inner.db.call(move |c| db::apply_reaction(c, &r)).await?;
+        Ok(SentInfo {
+            message_id: result.message_id.to_string(),
+            chat_jid: storage,
+            timestamp: ts,
+        })
     }
 
     /// Download (or retry) a message's media right now.
@@ -1141,6 +1189,58 @@ impl Inner {
                 self.group_fetch.lock().unwrap_or_else(|e| e.into_inner()).remove(&jid);
                 self.clone().maybe_fetch_group_name(jid, true);
             }
+            Event::PinUpdate(_)
+            | Event::MuteUpdate(_)
+            | Event::LabelEditUpdate(_)
+            | Event::LabelAssociationUpdate(_)
+            | Event::FavoritesUpdate(_) => self.store_org_event(&event).await?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// App-state sync of the owner's chat organisation: pins, mutes, labels
+    /// (WhatsApp Business labels and the custom chat lists of regular
+    /// WhatsApp, both carried as labels) and the Favorites list.
+    async fn store_org_event(&self, event: &Event) -> Result<()> {
+        match event {
+            Event::PinUpdate(u) => {
+                let jid = u.jid.to_non_ad_string();
+                let at = u.action_timestamp.as_ref().map(|t| t.as_secs()).unwrap_or_else(db::now);
+                let pinned = u.action.pinned.unwrap_or(false).then_some(at);
+                self.db.call(move |c| db::set_chat_pinned(c, &jid, pinned)).await?;
+            }
+            Event::MuteUpdate(u) => {
+                let jid = u.jid.to_non_ad_string();
+                let until = mute_until(u.action.muted.unwrap_or(false), u.action.mute_end_timestamp);
+                self.db.call(move |c| db::set_chat_mute(c, &jid, until)).await?;
+            }
+            Event::LabelEditUpdate(u) => {
+                let a = &u.action;
+                let (id, name) = (u.label_id.clone(), a.name.clone());
+                let color = a.color.map(i64::from);
+                let list_type = a.r#type.map(|t| format!("{t:?}").to_ascii_lowercase());
+                let deleted = a.deleted.unwrap_or(false);
+                tracing::debug!(label = %id, ?list_type, deleted, "WhatsApp label edit");
+                self.db
+                    .call(move |c| db::upsert_wa_label(c, &id, name.as_deref(), color, list_type.as_deref(), deleted))
+                    .await?;
+            }
+            Event::LabelAssociationUpdate(u) => {
+                let (id, jid) = (u.label_id.clone(), u.chat_jid.to_non_ad_string());
+                let labeled = u.action.labeled.unwrap_or(false);
+                self.db.call(move |c| db::set_wa_label_association(c, &id, &jid, labeled)).await?;
+            }
+            Event::FavoritesUpdate(u) => {
+                let jids: Vec<String> = u
+                    .action
+                    .favorites
+                    .iter()
+                    .filter_map(|f| f.id.as_deref().and_then(bare_jid))
+                    .filter(|j| storable_chat(j))
+                    .collect();
+                self.db.call(move |c| db::set_wa_favorites(c, &jids)).await?;
+            }
             _ => {}
         }
         Ok(())
@@ -1284,6 +1384,8 @@ impl Inner {
         if !src.is_from_me {
             let mut up = contact_base(&sender);
             up.push_name = Some(push_name.clone()).filter(|p| !p.is_empty());
+            // Verified WhatsApp Business name (drives the `business` category).
+            up.business_name = info.verified_name.as_ref().and_then(|v| v.name.clone());
             self.db.call(move |c| db::upsert_contact(c, &up)).await?;
         }
 
@@ -1291,12 +1393,25 @@ impl Inner {
         match convert::extract(&m.message) {
             Extracted::Ignore => {}
             Extracted::Revoke { target_id } => {
-                self.db.call(move |c| db::apply_revoke(c, &chat, &target_id)).await?;
+                self.db.call(move |c| db::apply_revoke(c, &chat, &target_id, ts)).await?;
             }
             Extracted::Edit { target_id, new_text } => {
                 self.db
-                    .call(move |c| db::apply_edit(c, &chat, &target_id, &new_text))
+                    .call(move |c| db::apply_edit(c, &chat, &target_id, &new_text, ts))
                     .await?;
+            }
+            Extracted::Reaction { target_id, emoji } => {
+                let r = db::NewReaction {
+                    chat_jid: chat,
+                    target_id,
+                    reactor_jid: Some(sender),
+                    from_me: src.is_from_me,
+                    reactor_name: Some(push_name).filter(|p| !p.is_empty() && !src.is_from_me),
+                    emoji,
+                    ts,
+                    reaction_id: Some(id),
+                };
+                self.db.call(move |c| db::apply_reaction(c, &r)).await?;
             }
             Extracted::Message(content) => {
                 let media_status = content
@@ -1395,6 +1510,7 @@ impl Inner {
                         db::apply_unread_count(&tx, jid, *n)?;
                     }
                 }
+                store_history_org(&tx, &batch.org)?;
                 tx.commit()?;
                 Ok(pending)
             })
@@ -1410,6 +1526,18 @@ impl Inner {
 /// App-state timestamps are seconds; tolerate milliseconds.
 fn normalize_epoch(t: i64) -> i64 {
     if t > 100_000_000_000 { t / 1000 } else { t }
+}
+
+/// Stored mute state: `None` unmuted, `Some(-1)` muted forever, otherwise the
+/// end time in seconds (WhatsApp sends milliseconds; -1 or 0 mean forever).
+fn mute_until(muted: bool, end: Option<i64>) -> Option<i64> {
+    if !muted {
+        return None;
+    }
+    match end {
+        Some(t) if t > 0 => Some(normalize_epoch(t)),
+        _ => Some(-1),
+    }
 }
 
 /// `(lid_user, phone_user)` if one JID is a LID and the other a phone number.
@@ -1443,6 +1571,106 @@ struct HistoryBatch {
     contacts: Vec<db::ContactUpdate>,
     lid_pn: Vec<(String, String)>,
     messages: Vec<NewMessage>,
+    org: HistoryOrg,
+}
+
+/// Organisation, reactions and edits found in a history sync chunk.
+#[derive(Default)]
+struct HistoryOrg {
+    /// (chat, pinned at, muted until) for chats pinned or muted at sync time.
+    chats: Vec<(String, Option<i64>, Option<i64>)>,
+    reactions: Vec<db::NewReaction>,
+    /// (chat, target id, Some(new text) for an edit / None for a deletion, ts)
+    mutations: Vec<(String, String, Option<String>, i64)>,
+}
+
+/// Collect a history message's reactions and any edit/deletion it carries.
+/// Returns false when the message is not a regular message to store.
+fn history_extras(org: &mut HistoryOrg, chat: &str, w: &wa::WebMessageInfo, extracted: &Extracted, ts: i64) -> bool {
+    let key = w.key.as_option();
+    let id = key.and_then(|k| k.id.clone()).unwrap_or_default();
+    let from_me = key.and_then(|k| k.from_me).unwrap_or(false);
+    let is_group = chat.ends_with("@g.us");
+    for r in &w.reactions {
+        let rk = r.key.as_option();
+        let reactor_me = rk.and_then(|k| k.from_me).unwrap_or(false);
+        let reactor = if is_group {
+            rk.and_then(|k| k.participant.as_deref()).and_then(bare_jid)
+        } else {
+            Some(chat.to_string())
+        };
+        org.reactions.push(db::NewReaction {
+            chat_jid: chat.to_string(),
+            target_id: id.clone(),
+            reactor_jid: reactor,
+            from_me: reactor_me,
+            reactor_name: None,
+            emoji: r.text.clone().unwrap_or_default(),
+            ts: r.sender_timestamp_ms.map(|t| t / 1000).unwrap_or(ts),
+            reaction_id: rk.and_then(|k| k.id.clone()),
+        });
+    }
+    if w.message_stub_type == Some(wa::web_message_info::StubType::REVOKE) && !id.is_empty() {
+        let at = w.revoke_message_timestamp.map(|t| normalize_epoch(t as i64)).unwrap_or(ts);
+        org.mutations.push((chat.to_string(), id, None, at));
+        return false;
+    }
+    match extracted {
+        Extracted::Message(_) => true,
+        Extracted::Edit { target_id, new_text } => {
+            org.mutations.push((chat.to_string(), target_id.clone(), Some(new_text.clone()), ts));
+            false
+        }
+        Extracted::Revoke { target_id } => {
+            org.mutations.push((chat.to_string(), target_id.clone(), None, ts));
+            false
+        }
+        Extracted::Reaction { target_id, emoji } => {
+            let reactor = if from_me {
+                None
+            } else if is_group {
+                w.participant.as_deref().or(key.and_then(|k| k.participant.as_deref())).and_then(bare_jid)
+            } else {
+                Some(chat.to_string())
+            };
+            org.reactions.push(db::NewReaction {
+                chat_jid: chat.to_string(),
+                target_id: target_id.clone(),
+                reactor_jid: reactor,
+                from_me,
+                reactor_name: if from_me { None } else { w.push_name.clone() },
+                emoji: emoji.clone(),
+                ts,
+                reaction_id: Some(id),
+            });
+            false
+        }
+        Extracted::Ignore => false,
+    }
+}
+
+/// Store a history chunk's organisation data (inside the chunk's transaction,
+/// after its messages so edits and reactions find their targets).
+fn store_history_org(tx: &rusqlite::Connection, org: &HistoryOrg) -> Result<()> {
+    for (jid, pinned, muted) in &org.chats {
+        // History only reports what is set; it never clears newer app-state.
+        if pinned.is_some() {
+            db::set_chat_pinned(tx, jid, *pinned)?;
+        }
+        if muted.is_some() {
+            db::set_chat_mute(tx, jid, *muted)?;
+        }
+    }
+    for r in &org.reactions {
+        db::apply_reaction(tx, r)?;
+    }
+    for (chat, target, text, ts) in &org.mutations {
+        match text {
+            Some(t) => db::apply_edit(tx, chat, target, t, *ts)?,
+            None => db::apply_revoke(tx, chat, target, *ts)?,
+        };
+    }
+    Ok(())
 }
 
 fn bare_jid(s: &str) -> Option<String> {
@@ -1500,10 +1728,23 @@ fn build_history_batch(
                 .or(conv.last_msg_timestamp)
                 .map(|t| t as i64),
         ));
+        let pinned = conv.pinned.filter(|p| *p > 0).map(|p| normalize_epoch(i64::from(p)));
+        let muted = conv
+            .mute_end_time
+            .filter(|t| *t > 0)
+            .map(|t| mute_until(true, i64::try_from(t).ok()).unwrap_or(-1));
+        if pinned.is_some() || muted.is_some() {
+            b.org.chats.push((chat.clone(), pinned, muted));
+        }
         for hm in &conv.messages {
             let Some(w) = hm.message.as_option() else { continue };
             let Some(key) = w.key.as_option() else { continue };
             let Some(id) = key.id.clone() else { continue };
+            let ts = w.message_timestamp.unwrap_or(0) as i64;
+            let extracted = w.message.as_option().map(convert::extract).unwrap_or(Extracted::Ignore);
+            if !history_extras(&mut b.org, &chat, w, &extracted, ts) {
+                continue;
+            }
             let Some(msg) = w.message.as_option() else { continue };
             let from_me = key.from_me.unwrap_or(false);
             let sender = if from_me {
@@ -1516,10 +1757,18 @@ fn build_history_batch(
             } else {
                 Some(chat.clone())
             };
-            let content = match convert::extract(msg) {
+            let content = match extracted {
                 Extracted::Message(c) => c,
                 _ => continue,
             };
+            if !from_me
+                && !chat.ends_with("@g.us")
+                && let Some(biz) = w.verified_biz_name.clone().filter(|n| !n.is_empty())
+            {
+                let mut c = contact_base(&chat);
+                c.business_name = Some(biz);
+                b.contacts.push(c);
+            }
             let media_status = content.media.as_ref().map(|md| {
                 if !download_media {
                     "skipped"
@@ -1623,5 +1872,105 @@ mod tests {
         assert_eq!(b.messages[0].sender_jid.as_deref(), Some("15550001111@s.whatsapp.net"));
         assert_eq!(b.chat_names, vec![("15550001111@s.whatsapp.net".into(), "Alice".into())]);
         assert_eq!(b.chat_meta[0].1, Some(2));
+    }
+
+    fn history_msg(id: &str, from_me: bool, ts: u64, message: Option<wa::Message>) -> wa::HistorySyncMsg {
+        let mut hm = wa::HistorySyncMsg::default();
+        hm.message = MessageField::some({
+            let mut w = wa::WebMessageInfo::default();
+            w.key = MessageField::some({
+                let mut k = wa::MessageKey::default();
+                k.id = Some(id.into());
+                k.from_me = Some(from_me);
+                k
+            });
+            if let Some(m) = message {
+                w.message = MessageField::some(m);
+            }
+            w.message_timestamp = Some(ts);
+            w
+        });
+        hm
+    }
+
+    #[test]
+    fn history_batch_carries_reactions_edits_and_organisation() {
+        use wa::message::protocol_message::Type;
+        let mut conv = wa::Conversation::default();
+        conv.id = "15550001111@s.whatsapp.net".into();
+        conv.pinned = Some(1_700_000_500);
+        conv.mute_end_time = Some(1_800_000_000_000);
+        // A message with reactions attached (theirs and mine).
+        let mut hm = history_msg("H1", false, 1_700_000_000, Some(wa::Message::text("original")));
+        if let Some(w) = hm.message.as_option_mut() {
+            w.verified_biz_name = Some("Shop Ltd".into());
+            for (from_me, emoji) in [(false, "👍"), (true, "❤️")] {
+                let mut r = wa::Reaction::default();
+                r.key = MessageField::some({
+                    let mut k = wa::MessageKey::default();
+                    k.from_me = Some(from_me);
+                    k.id = Some(format!("R{from_me}"));
+                    k
+                });
+                r.text = Some(emoji.into());
+                r.sender_timestamp_ms = Some(1_700_000_100_000);
+                w.reactions.push(r);
+            }
+        }
+        conv.messages.push(hm);
+        // An edit of H1 and a message deleted for everyone.
+        let mut edit = wa::Message::default();
+        edit.protocol_message = MessageField::some({
+            let mut p = wa::message::ProtocolMessage::default();
+            p.r#type = Some(Type::MESSAGE_EDIT);
+            p.key = MessageField::some({
+                let mut k = wa::MessageKey::default();
+                k.id = Some("H1".into());
+                k
+            });
+            p.edited_message = MessageField::some(wa::Message::text("edited"));
+            p
+        });
+        conv.messages.push(history_msg("E1", false, 1_700_000_200, Some(edit)));
+        let mut revoked = history_msg("H0", false, 1_699_999_000, None);
+        if let Some(w) = revoked.message.as_option_mut() {
+            w.message_stub_type = Some(wa::web_message_info::StubType::REVOKE);
+        }
+        conv.messages.push(revoked);
+        let mut hs = wa::HistorySync::default();
+        hs.conversations.push(conv);
+
+        let b = build_history_batch(&hs, Some("1999@s.whatsapp.net"), true, 1000);
+        assert_eq!(b.messages.len(), 1, "edits, deletions and reactions are not messages");
+        assert_eq!(b.org.chats, vec![("15550001111@s.whatsapp.net".to_string(), Some(1_700_000_500), Some(1_800_000_000))]);
+        let r: Vec<_> = b.org.reactions.iter().map(|r| (r.from_me, r.emoji.as_str(), r.ts)).collect();
+        assert_eq!(r, [(false, "👍", 1_700_000_100), (true, "❤️", 1_700_000_100)]);
+        assert_eq!(b.org.reactions[0].reactor_jid.as_deref(), Some("15550001111@s.whatsapp.net"));
+        assert_eq!(b.org.mutations.len(), 2);
+        assert!(b.contacts.iter().any(|c| c.business_name.as_deref() == Some("Shop Ltd")));
+
+        // Stored in one go: the edit and reactions land on H1.
+        let dir = tempfile::tempdir().unwrap();
+        let keys = crate::crypto::Keys::derive("test master secret that is at least 32 chars");
+        let db = Db::open(&dir.path().join("m.db"), &keys.messages_db).unwrap();
+        db.with(|c| {
+            for m in &b.messages {
+                db::insert_message(c, m)?;
+            }
+            store_history_org(c, &b.org)?;
+            let m = db::get_message(c, None, "H1")?.unwrap();
+            assert_eq!(m.text.as_deref(), Some("edited"));
+            assert_eq!(db::reaction_summary(c, &m.chat_jid, "H1")?.len(), 2);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn mute_states() {
+        assert_eq!(mute_until(false, Some(5)), None);
+        assert_eq!(mute_until(true, Some(-1)), Some(-1));
+        assert_eq!(mute_until(true, None), Some(-1));
+        assert_eq!(mute_until(true, Some(1_800_000_000_000)), Some(1_800_000_000));
     }
 }

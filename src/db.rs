@@ -181,6 +181,88 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE messages ADD COLUMN wire_chat_jid TEXT;
     ALTER TABLE messages ADD COLUMN wire_sender_jid TEXT;
     "#,
+    r#"
+    -- organisation, reactions and edit history
+    -- Chat organisation synced from WhatsApp (pin, mute) next to `archived`.
+    ALTER TABLE chats ADD COLUMN pinned_at INTEGER;
+    ALTER TABLE chats ADD COLUMN mute_until INTEGER;
+
+    -- Labels: WhatsApp labels/lists (source 'whatsapp', keyed by wa_id) and
+    -- server-side tags (source 'custom', never sent to WhatsApp).
+    CREATE TABLE labels (
+        id INTEGER PRIMARY KEY,
+        source TEXT NOT NULL,
+        wa_id TEXT,
+        name TEXT NOT NULL,
+        color INTEGER,
+        list_type TEXT,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(source, wa_id)
+    );
+    CREATE TABLE chat_labels (
+        label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE,
+        chat_jid TEXT NOT NULL,
+        added_at INTEGER NOT NULL,
+        PRIMARY KEY (label_id, chat_jid)
+    );
+    CREATE INDEX chat_labels_chat ON chat_labels(chat_jid);
+
+    -- Reactions aggregated on the target message: the latest reaction of each
+    -- reactor ('me' for the owner). An empty emoji records a removal.
+    CREATE TABLE reactions (
+        chat_jid TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        reactor_jid TEXT NOT NULL,
+        from_me INTEGER NOT NULL,
+        reactor_name TEXT,
+        emoji TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        reaction_id TEXT,
+        PRIMARY KEY (chat_jid, target_id, reactor_jid)
+    );
+
+    -- Edits and deletions keep earlier text.
+    ALTER TABLE messages ADD COLUMN edited_at INTEGER;
+    ALTER TABLE messages ADD COLUMN deleted_at INTEGER;
+    CREATE TABLE message_versions (
+        id INTEGER PRIMARY KEY,
+        chat_jid TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        text TEXT,
+        valid_from INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        recorded_at INTEGER NOT NULL
+    );
+    CREATE INDEX message_versions_msg ON message_versions(chat_jid, message_id);
+    -- Edits/deletions that arrived before the message they change.
+    CREATE TABLE pending_mutations (
+        chat_jid TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        text TEXT,
+        ts INTEGER NOT NULL,
+        received_at INTEGER NOT NULL,
+        PRIMARY KEY (chat_jid, target_id, kind, ts)
+    );
+
+    -- Earlier versions stored reactions as standalone messages: fold them in.
+    INSERT INTO reactions (chat_jid, target_id, reactor_jid, from_me, reactor_name, emoji, ts, reaction_id)
+    SELECT chat_jid, quoted_id,
+           CASE WHEN from_me THEN 'me' ELSE COALESCE(sender_jid, chat_jid) END,
+           from_me, sender_name,
+           CASE WHEN text IS NULL OR text = '(reaction removed)' THEN '' ELSE text END,
+           ts, id
+    FROM messages WHERE kind = 'reaction' AND quoted_id IS NOT NULL ORDER BY ts, rowid
+    ON CONFLICT(chat_jid, target_id, reactor_jid) DO UPDATE SET
+        emoji = excluded.emoji, ts = excluded.ts, reaction_id = excluded.reaction_id,
+        reactor_name = COALESCE(excluded.reactor_name, reactions.reactor_name)
+    WHERE excluded.ts >= reactions.ts;
+    DELETE FROM messages WHERE kind = 'reaction';
+    UPDATE chats SET unread_count = (
+        SELECT count(*) FROM messages m WHERE m.chat_jid = chats.jid AND m.from_me = 0 AND m.is_read = 0);
+    "#,
 ];
 
 pub fn now() -> i64 {
@@ -489,6 +571,8 @@ pub fn insert_message(conn: &Connection, m: &NewMessage) -> Result<Option<i64>> 
         params![m.chat_jid, m.chat_jid.ends_with("@g.us"), m.ts, preview_of(m), now()],
     )?;
     recompute_unread(conn, &m.chat_jid)?;
+    // Edits/deletions that overtook this message apply now.
+    apply_pending_mutations(conn, &m.chat_jid, &m.id)?;
     Ok(Some(rowid))
 }
 
@@ -516,22 +600,283 @@ pub fn preview_text(kind: &str, text: Option<&str>, deleted: bool) -> String {
     p
 }
 
-pub fn apply_edit(conn: &Connection, chat_jid: &str, id: &str, new_text: &str) -> Result<()> {
-    let chat_jid = &canonical_jid(conn, chat_jid)?;
+// ---------------------------------------------------------------------------
+// Edits and deletions (with history)
+// ---------------------------------------------------------------------------
+
+/// (text, ts, edited_at, deleted) of a stored message.
+type EditState = (Option<String>, i64, Option<i64>, bool);
+
+/// Current state of a stored message relevant to edits.
+fn edit_state(conn: &Connection, chat_jid: &str, id: &str) -> Result<Option<EditState>> {
+    Ok(conn
+        .query_row(
+            "SELECT text, ts, edited_at, deleted FROM messages WHERE chat_jid = ?1 AND id = ?2",
+            params![chat_jid, id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?)
+}
+
+/// Remember an earlier text of a message (idempotent).
+fn add_version(conn: &Connection, chat_jid: &str, id: &str, text: Option<&str>, valid_from: i64, reason: &str) -> Result<()> {
+    let known: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_versions WHERE chat_jid = ?1 AND message_id = ?2
+             AND valid_from = ?3 AND text IS ?4)",
+        params![chat_jid, id, valid_from, text],
+        |r| r.get(0),
+    )?;
+    if !known {
+        conn.execute(
+            "INSERT INTO message_versions (chat_jid, message_id, text, valid_from, reason, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![chat_jid, id, text, valid_from, reason, now()],
+        )?;
+    }
+    Ok(())
+}
+
+fn defer_mutation(conn: &Connection, chat_jid: &str, id: &str, kind: &str, text: Option<&str>, ts: i64) -> Result<()> {
     conn.execute(
-        "UPDATE messages SET text = ?3, edited = 1 WHERE chat_jid = ?1 AND id = ?2",
-        params![chat_jid, id, new_text],
+        "INSERT OR IGNORE INTO pending_mutations (chat_jid, target_id, kind, text, ts, received_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![chat_jid, id, kind, text, ts, now()],
     )?;
     Ok(())
 }
 
-pub fn apply_revoke(conn: &Connection, chat_jid: &str, id: &str) -> Result<()> {
+/// Apply an edit made at `ts`. The text it replaces is kept as a version; an
+/// edit older than the current text is kept as an intermediate version; an
+/// edit of a message not stored yet waits for it. Returns whether the message
+/// was found.
+pub fn apply_edit(conn: &Connection, chat_jid: &str, id: &str, new_text: &str, ts: i64) -> Result<bool> {
     let chat_jid = &canonical_jid(conn, chat_jid)?;
+    let Some((text, orig_ts, edited_at, deleted)) = edit_state(conn, chat_jid, id)? else {
+        defer_mutation(conn, chat_jid, id, "edit", Some(new_text), ts)?;
+        return Ok(false);
+    };
+    let current_from = edited_at.unwrap_or(orig_ts);
+    if deleted || ts < current_from {
+        // Late (out-of-order) edit: history only.
+        add_version(conn, chat_jid, id, Some(new_text), ts, "edit")?;
+        conn.execute("UPDATE messages SET edited = 1 WHERE chat_jid = ?1 AND id = ?2", params![chat_jid, id])?;
+        return Ok(true);
+    }
+    if text.as_deref() != Some(new_text) {
+        add_version(conn, chat_jid, id, text.as_deref(), current_from, if edited_at.is_some() { "edit" } else { "original" })?;
+    }
     conn.execute(
-        "UPDATE messages SET deleted = 1, text = NULL WHERE chat_jid = ?1 AND id = ?2",
+        "UPDATE messages SET text = ?3, edited = 1, edited_at = ?4 WHERE chat_jid = ?1 AND id = ?2",
+        params![chat_jid, id, new_text, ts],
+    )?;
+    Ok(true)
+}
+
+/// "Delete for everyone" at `ts`: the message is marked deleted and its text
+/// moves to the version history (so it leaves the search index but can still
+/// be shown on explicit request). Returns whether the message was found.
+pub fn apply_revoke(conn: &Connection, chat_jid: &str, id: &str, ts: i64) -> Result<bool> {
+    let chat_jid = &canonical_jid(conn, chat_jid)?;
+    let Some((text, orig_ts, edited_at, deleted)) = edit_state(conn, chat_jid, id)? else {
+        defer_mutation(conn, chat_jid, id, "revoke", None, ts)?;
+        return Ok(false);
+    };
+    if deleted {
+        return Ok(true);
+    }
+    if text.is_some() {
+        add_version(conn, chat_jid, id, text.as_deref(), edited_at.unwrap_or(orig_ts), "deleted")?;
+    }
+    conn.execute(
+        "UPDATE messages SET deleted = 1, deleted_at = ?3, text = NULL WHERE chat_jid = ?1 AND id = ?2",
+        params![chat_jid, id, ts],
+    )?;
+    Ok(true)
+}
+
+/// Apply edits/deletions that arrived before the message itself.
+fn apply_pending_mutations(conn: &Connection, chat_jid: &str, id: &str) -> Result<()> {
+    let pending: Vec<(String, Option<String>, i64)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT kind, text, ts FROM pending_mutations WHERE chat_jid = ?1 AND target_id = ?2 ORDER BY ts",
+        )?;
+        stmt.query_map(params![chat_jid, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "DELETE FROM pending_mutations WHERE chat_jid = ?1 AND target_id = ?2",
         params![chat_jid, id],
     )?;
+    for (kind, text, ts) in pending {
+        match kind.as_str() {
+            "edit" => {
+                apply_edit(conn, chat_jid, id, text.as_deref().unwrap_or(""), ts)?;
+            }
+            "revoke" => {
+                apply_revoke(conn, chat_jid, id, ts)?;
+            }
+            _ => {}
+        }
+    }
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MessageVersion {
+    pub text: Option<String>,
+    /// When this text became current (send time, or the edit that introduced it).
+    pub valid_from: i64,
+    /// `original`, `edit` or `deleted` (the text at the time of deletion).
+    pub reason: String,
+}
+
+/// Edit/deletion details and reactions of a message, for display.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MessageExtras {
+    pub edited_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+    /// Earlier texts, oldest first.
+    pub versions: Vec<MessageVersion>,
+    pub reactions: Vec<ReactionSummary>,
+}
+
+impl MessageExtras {
+    /// The text a deleted message had when it was deleted.
+    pub fn deleted_text(&self) -> Option<&str> {
+        self.versions
+            .iter()
+            .rev()
+            .find(|v| v.reason == "deleted")
+            .and_then(|v| v.text.as_deref())
+    }
+
+    /// Earlier versions, excluding the preserved text of a deleted message.
+    pub fn previous_versions(&self) -> impl Iterator<Item = &MessageVersion> {
+        self.versions.iter().filter(|v| v.reason != "deleted")
+    }
+}
+
+/// Extras for messages of one chat, keyed by message id (only non-empty entries).
+pub fn message_extras(conn: &Connection, chat_jid: &str, ids: &[String]) -> Result<std::collections::HashMap<String, MessageExtras>> {
+    let mut out = std::collections::HashMap::new();
+    let mut state = conn.prepare_cached("SELECT edited_at, deleted_at FROM messages WHERE chat_jid = ?1 AND id = ?2")?;
+    let mut versions = conn.prepare_cached(
+        "SELECT text, valid_from, reason FROM message_versions WHERE chat_jid = ?1 AND message_id = ?2
+         ORDER BY valid_from, id",
+    )?;
+    for id in ids {
+        let (edited_at, deleted_at): (Option<i64>, Option<i64>) = state
+            .query_row(params![chat_jid, id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or((None, None));
+        let v = versions
+            .query_map(params![chat_jid, id], |r| {
+                Ok(MessageVersion { text: r.get(0)?, valid_from: r.get(1)?, reason: r.get(2)? })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let reactions = reaction_summary(conn, chat_jid, id)?;
+        if edited_at.is_some() || deleted_at.is_some() || !v.is_empty() || !reactions.is_empty() {
+            out.insert(id.clone(), MessageExtras { edited_at, deleted_at, versions: v, reactions });
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Reactions
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct NewReaction {
+    pub chat_jid: String,
+    pub target_id: String,
+    /// The reactor; ignored when `from_me` (the owner is stored as `me`).
+    pub reactor_jid: Option<String>,
+    pub from_me: bool,
+    pub reactor_name: Option<String>,
+    /// Empty when the reaction was removed.
+    pub emoji: String,
+    pub ts: i64,
+    pub reaction_id: Option<String>,
+}
+
+/// Record a reaction: the latest one per reactor wins (older ones arriving
+/// late are ignored); an empty emoji removes the reactor's reaction.
+pub fn apply_reaction(conn: &Connection, r: &NewReaction) -> Result<bool> {
+    let chat_jid = canonical_jid(conn, &r.chat_jid)?;
+    let reactor = if r.from_me {
+        "me".to_string()
+    } else {
+        match r.reactor_jid.as_deref() {
+            Some(j) => canonical_jid(conn, j)?,
+            None if !chat_jid.ends_with("@g.us") => chat_jid.clone(),
+            None => return Ok(false),
+        }
+    };
+    let changed = conn.execute(
+        "INSERT INTO reactions (chat_jid, target_id, reactor_jid, from_me, reactor_name, emoji, ts, reaction_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(chat_jid, target_id, reactor_jid) DO UPDATE SET
+            emoji = excluded.emoji, ts = excluded.ts, reaction_id = excluded.reaction_id,
+            reactor_name = COALESCE(excluded.reactor_name, reactions.reactor_name)
+         WHERE excluded.ts >= reactions.ts",
+        params![
+            chat_jid,
+            r.target_id,
+            reactor,
+            r.from_me,
+            r.reactor_name.as_deref().filter(|n| !n.is_empty()),
+            r.emoji.trim(),
+            r.ts,
+            r.reaction_id
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ReactionSummary {
+    pub emoji: String,
+    pub count: usize,
+    /// Display names of the reactors ("me" for the owner); third-party names.
+    pub reactors: Vec<String>,
+}
+
+/// Current reactions on a message, grouped by emoji in order of first use.
+pub fn reaction_summary(conn: &Connection, chat_jid: &str, target_id: &str) -> Result<Vec<ReactionSummary>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.emoji, r.from_me, r.reactor_jid,
+                COALESCE(ct.full_name, ct.first_name, ct.business_name, ct.push_name, r.reactor_name)
+         FROM reactions r LEFT JOIN contacts ct ON ct.jid = r.reactor_jid
+         WHERE r.chat_jid = ?1 AND r.target_id = ?2 AND r.emoji != ''
+         ORDER BY r.ts, r.reactor_jid",
+    )?;
+    let rows = stmt
+        .query_map(params![chat_jid, target_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out: Vec<ReactionSummary> = Vec::new();
+    for (emoji, from_me, jid, name) in rows {
+        let who = if from_me {
+            "me".to_string()
+        } else {
+            name.filter(|n| !n.trim().is_empty())
+                .or_else(|| crate::ident::display_phone(&jid))
+                .unwrap_or(jid)
+        };
+        match out.iter_mut().find(|s| s.emoji == emoji) {
+            Some(s) => {
+                s.count += 1;
+                s.reactors.push(who);
+            }
+            None => out.push(ReactionSummary { emoji, count: 1, reactors: vec![who] }),
+        }
+    }
+    Ok(out)
 }
 
 pub fn upsert_chat_name(conn: &Connection, jid: &str, name: &str) -> Result<()> {
@@ -606,6 +951,7 @@ pub fn record_lid_mapping(conn: &Connection, lid_user: &str, pn_user: &str) -> R
     }
     let lid = format!("{lid_user}@lid");
     let pn = format!("{pn_user}@s.whatsapp.net");
+    move_org_rows(conn, &lid, &pn)?;
 
     // Messages of the LID chat move to the phone-number chat. A message already
     // stored under both identities keeps its phone-number copy.
@@ -843,7 +1189,23 @@ pub fn list_chats(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<ChatRow>> {
+    list_chats_filtered(conn, query, unread_only, include_archived, include_groups, limit, offset, &ChatFilter::default())
+}
+
+/// `list_chats` narrowed by a label and/or an automatic category.
+#[allow(clippy::too_many_arguments)]
+pub fn list_chats_filtered(
+    conn: &Connection,
+    query: Option<&str>,
+    unread_only: bool,
+    include_archived: bool,
+    include_groups: bool,
+    limit: i64,
+    offset: i64,
+    filter: &ChatFilter,
+) -> Result<Vec<ChatRow>> {
     let like = query.map(|q| format!("%{}%", escape_like(q.trim())));
+    let org = filter.sql(now())?;
     let mut stmt = conn.prepare(&format!(
         "{CHAT_SELECT}
          WHERE (?1 IS NULL OR c.name LIKE ?1 ESCAPE '\\' OR ct.full_name LIKE ?1 ESCAPE '\\'
@@ -856,12 +1218,13 @@ pub fn list_chats(
            AND (?3 = 1 OR c.archived = 0)
            AND (?6 = 1 OR c.is_group = 0)
            AND c.last_message_at IS NOT NULL
+           AND {org}
          ORDER BY c.last_message_at DESC
          LIMIT ?4 OFFSET ?5"
     ))?;
     let rows = stmt
         .query_map(
-            params![like, unread_only, include_archived, limit, offset, include_groups],
+            params![like, unread_only, include_archived, limit, offset, include_groups, filter.label],
             chat_from_row,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -879,6 +1242,427 @@ pub fn get_chat(conn: &Connection, jid: &str) -> Result<Option<ChatRow>> {
         .optional()?)
 }
 
+// ---------------------------------------------------------------------------
+// Chat organisation: WhatsApp labels/lists, custom tags, pin/mute, categories
+// ---------------------------------------------------------------------------
+
+/// Automatic categories, computed at query time.
+pub const CATEGORIES: &[(&str, &str)] = &[
+    ("direct", "one-to-one chats"),
+    ("group", "group chats"),
+    ("saved_contact", "direct chats with someone in the address book"),
+    ("unknown_number", "direct chats with a number not in the address book"),
+    ("business", "chats with a WhatsApp Business account"),
+    ("active", "last message within 7 days"),
+    ("dormant", "no message for more than 90 days"),
+    ("waiting_for_reply", "the last message is from them"),
+    ("unread", "unread incoming messages"),
+    ("pinned", "pinned in WhatsApp"),
+    ("muted", "muted in WhatsApp"),
+    ("archived", "archived in WhatsApp"),
+];
+
+const ACTIVE_SECS: i64 = 7 * 86_400;
+const DORMANT_SECS: i64 = 90 * 86_400;
+const SAVED_SQL: &str = "(ct.full_name IS NOT NULL OR ct.first_name IS NOT NULL \
+     OR ctp.full_name IS NOT NULL OR ctp.first_name IS NOT NULL)";
+
+/// SQL condition (over the `CHAT_SELECT` aliases) for an automatic category.
+fn category_sql(category: &str, now: i64) -> Option<String> {
+    Some(match category {
+        "direct" => "c.is_group = 0".into(),
+        "group" => "c.is_group = 1".into(),
+        "saved_contact" => format!("(c.is_group = 0 AND {SAVED_SQL})"),
+        "unknown_number" => format!("(c.is_group = 0 AND NOT {SAVED_SQL})"),
+        "business" => "(ct.business_name IS NOT NULL OR ctp.business_name IS NOT NULL)".into(),
+        "active" => format!("c.last_message_at >= {}", now - ACTIVE_SECS),
+        "dormant" => format!("c.last_message_at < {}", now - DORMANT_SECS),
+        "waiting_for_reply" => "lm.from_me = 0".into(),
+        "unread" => "c.unread_count > 0".into(),
+        "pinned" => "c.pinned_at IS NOT NULL".into(),
+        "muted" => format!("(c.mute_until = -1 OR c.mute_until > {now})"),
+        "archived" => "c.archived = 1".into(),
+        _ => return None,
+    })
+}
+
+/// Narrowing of `list_chats` by label (name or id, any source) and category.
+#[derive(Debug, Clone, Default)]
+pub struct ChatFilter {
+    pub label: Option<String>,
+    pub category: Option<String>,
+}
+
+impl ChatFilter {
+    /// Condition to AND into the chat query; binds the label as `?7`.
+    fn sql(&self, now: i64) -> Result<String> {
+        let mut sql = "(?7 IS NULL OR EXISTS (SELECT 1 FROM chat_labels cl JOIN labels l ON l.id = cl.label_id
+             WHERE cl.chat_jid = c.jid AND l.deleted = 0
+               AND (l.name = ?7 COLLATE NOCASE OR CAST(l.id AS TEXT) = ?7)))"
+            .to_string();
+        if let Some(cat) = &self.category {
+            let cond = category_sql(cat, now).with_context(|| format!("unknown category '{cat}'"))?;
+            sql.push_str(" AND ");
+            sql.push_str(&cond);
+        }
+        Ok(sql)
+    }
+}
+
+pub fn is_category(name: &str) -> bool {
+    CATEGORIES.iter().any(|(c, _)| *c == name)
+}
+
+/// Organisation facts about a chat that are not part of `ChatRow`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ChatOrg {
+    pub pinned: bool,
+    pub muted: bool,
+    pub saved_contact: bool,
+    pub business: bool,
+    /// Label names (WhatsApp labels and custom tags).
+    pub labels: Vec<String>,
+}
+
+pub fn chat_org(conn: &Connection, jids: &[String]) -> Result<std::collections::HashMap<String, ChatOrg>> {
+    let now = now();
+    let mut out = std::collections::HashMap::new();
+    let mut info = conn.prepare_cached(&format!(
+        "SELECT c.pinned_at IS NOT NULL, (c.mute_until = -1 OR c.mute_until > ?2), {SAVED_SQL},
+                (ct.business_name IS NOT NULL OR ctp.business_name IS NOT NULL)
+         FROM chats c
+         LEFT JOIN contacts ct ON ct.jid = c.jid
+         LEFT JOIN contacts ctp ON ctp.jid = c.pn_jid
+         WHERE c.jid = ?1"
+    ))?;
+    let mut labels = conn.prepare_cached(
+        "SELECT l.name FROM chat_labels cl JOIN labels l ON l.id = cl.label_id
+         WHERE cl.chat_jid = ?1 AND l.deleted = 0 ORDER BY l.source DESC, l.name",
+    )?;
+    for jid in jids {
+        let Some((pinned, muted, saved_contact, business)) = info
+            .query_row(params![jid, now], |r| {
+                Ok((r.get(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false), r.get(2)?, r.get(3)?))
+            })
+            .optional()?
+        else {
+            continue;
+        };
+        let names = labels
+            .query_map(params![jid], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out.insert(jid.clone(), ChatOrg { pinned, muted, saved_contact, business, labels: names });
+    }
+    Ok(out)
+}
+
+/// The automatic categories a chat falls in.
+pub fn chat_categories(c: &ChatRow, org: &ChatOrg, now: i64) -> Vec<&'static str> {
+    let mut out = vec![if c.is_group { "group" } else { "direct" }];
+    if !c.is_group {
+        out.push(if org.saved_contact { "saved_contact" } else { "unknown_number" });
+    }
+    if org.business {
+        out.push("business");
+    }
+    match c.last_message_at {
+        Some(t) if t >= now - ACTIVE_SECS => out.push("active"),
+        Some(t) if t < now - DORMANT_SECS => out.push("dormant"),
+        _ => {}
+    }
+    if c.last_from_me == Some(false) {
+        out.push("waiting_for_reply");
+    }
+    if c.unread_count > 0 {
+        out.push("unread");
+    }
+    if org.pinned {
+        out.push("pinned");
+    }
+    if org.muted {
+        out.push("muted");
+    }
+    if c.archived {
+        out.push("archived");
+    }
+    out
+}
+
+/// WhatsApp pin state (`pinned_at` = when it was pinned; `None` unpins).
+pub fn set_chat_pinned(conn: &Connection, jid: &str, pinned_at: Option<i64>) -> Result<()> {
+    let jid = &canonical_jid(conn, jid)?;
+    conn.execute(
+        "INSERT INTO chats (jid, is_group, pinned_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(jid) DO UPDATE SET pinned_at = excluded.pinned_at, updated_at = excluded.updated_at",
+        params![jid, jid.ends_with("@g.us"), pinned_at, now()],
+    )?;
+    Ok(())
+}
+
+/// WhatsApp mute state: `Some(-1)` forever, `Some(ts)` until then, `None` unmuted.
+pub fn set_chat_mute(conn: &Connection, jid: &str, mute_until: Option<i64>) -> Result<()> {
+    let jid = &canonical_jid(conn, jid)?;
+    conn.execute(
+        "INSERT INTO chats (jid, is_group, mute_until, updated_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(jid) DO UPDATE SET mute_until = excluded.mute_until, updated_at = excluded.updated_at",
+        params![jid, jid.ends_with("@g.us"), mute_until, now()],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LabelRow {
+    pub id: i64,
+    /// `whatsapp` (synced, read-only here) or `custom` (server-side tag).
+    pub source: String,
+    pub wa_id: Option<String>,
+    pub name: String,
+    pub color: Option<i64>,
+    pub list_type: Option<String>,
+    pub deleted: bool,
+    /// Number of chats carrying the label.
+    pub chats: i64,
+}
+
+const LABEL_SELECT: &str = "SELECT l.id, l.source, l.wa_id, l.name, l.color, l.list_type, l.deleted,
+        (SELECT count(*) FROM chat_labels cl WHERE cl.label_id = l.id) FROM labels l";
+
+fn label_from_row(r: &Row<'_>) -> rusqlite::Result<LabelRow> {
+    Ok(LabelRow {
+        id: r.get(0)?,
+        source: r.get(1)?,
+        wa_id: r.get(2)?,
+        name: r.get(3)?,
+        color: r.get(4)?,
+        list_type: r.get(5)?,
+        deleted: r.get(6)?,
+        chats: r.get(7)?,
+    })
+}
+
+pub fn list_labels(conn: &Connection, include_deleted: bool) -> Result<Vec<LabelRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "{LABEL_SELECT} WHERE (?1 = 1 OR l.deleted = 0) ORDER BY l.source DESC, l.name COLLATE NOCASE"
+    ))?;
+    let rows = stmt
+        .query_map(params![include_deleted], label_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn get_label(conn: &Connection, id: i64) -> Result<Option<LabelRow>> {
+    Ok(conn
+        .query_row(&format!("{LABEL_SELECT} WHERE l.id = ?1"), params![id], label_from_row)
+        .optional()?)
+}
+
+/// A live label by id or (case-insensitive) name, optionally of one source.
+pub fn find_label(conn: &Connection, name_or_id: &str, source: Option<&str>) -> Result<Option<LabelRow>> {
+    let key = name_or_id.trim();
+    Ok(conn
+        .query_row(
+            &format!(
+                "{LABEL_SELECT} WHERE l.deleted = 0 AND (?2 IS NULL OR l.source = ?2)
+                   AND (l.name = ?1 COLLATE NOCASE OR CAST(l.id AS TEXT) = ?1)
+                 ORDER BY (CAST(l.id AS TEXT) = ?1) DESC, (l.source = 'custom') DESC LIMIT 1"
+            ),
+            params![key, source],
+            label_from_row,
+        )
+        .optional()?)
+}
+
+/// A label/tag name as typed by a person: trimmed, one line, at most 60 characters.
+pub fn clean_label_name(name: &str) -> Result<String> {
+    let cleaned: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        bail!("tag name is empty");
+    }
+    if cleaned.chars().count() > 60 {
+        bail!("tag name is too long (max 60 characters)");
+    }
+    if cleaned.chars().all(|c| c.is_ascii_digit()) {
+        bail!("tag name cannot be only digits (digits are used for label ids)");
+    }
+    Ok(cleaned)
+}
+
+/// The custom tag called `name`, created if needed. Returns (id, created).
+pub fn ensure_custom_label(conn: &Connection, name: &str) -> Result<(i64, bool)> {
+    let name = clean_label_name(name)?;
+    if let Some(l) = find_label(conn, &name, Some("custom"))? {
+        return Ok((l.id, false));
+    }
+    conn.execute(
+        "INSERT INTO labels (source, wa_id, name, created_at, updated_at) VALUES ('custom', NULL, ?1, ?2, ?2)",
+        params![name, now()],
+    )?;
+    Ok((conn.last_insert_rowid(), true))
+}
+
+fn custom_label(conn: &Connection, id: i64) -> Result<LabelRow> {
+    match get_label(conn, id)? {
+        Some(l) if l.source == "custom" && !l.deleted => Ok(l),
+        Some(_) => bail!("label {id} is synced from WhatsApp and can only be changed in WhatsApp"),
+        None => bail!("no label with id {id}"),
+    }
+}
+
+pub fn rename_custom_label(conn: &Connection, id: i64, new_name: &str) -> Result<()> {
+    custom_label(conn, id)?;
+    let name = clean_label_name(new_name)?;
+    if let Some(other) = find_label(conn, &name, Some("custom"))?
+        && other.id != id
+    {
+        bail!("a tag named '{name}' already exists");
+    }
+    conn.execute("UPDATE labels SET name = ?2, updated_at = ?3 WHERE id = ?1", params![id, name, now()])?;
+    Ok(())
+}
+
+pub fn delete_custom_label(conn: &Connection, id: i64) -> Result<()> {
+    custom_label(conn, id)?;
+    conn.execute("DELETE FROM chat_labels WHERE label_id = ?1", params![id])?;
+    conn.execute("DELETE FROM labels WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+/// Add (or remove) a custom tag on a chat. Returns whether anything changed.
+pub fn set_custom_tag(conn: &Connection, label_id: i64, chat_jid: &str, on: bool) -> Result<bool> {
+    custom_label(conn, label_id)?;
+    let chat_jid = canonical_jid(conn, chat_jid)?;
+    let n = if on {
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_labels (label_id, chat_jid, added_at) VALUES (?1, ?2, ?3)",
+            params![label_id, chat_jid, now()],
+        )?
+    } else {
+        conn.execute("DELETE FROM chat_labels WHERE label_id = ?1 AND chat_jid = ?2", params![label_id, chat_jid])?
+    };
+    Ok(n > 0)
+}
+
+/// Chats carrying a label.
+pub fn label_chats(conn: &Connection, label_id: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT chat_jid FROM chat_labels WHERE label_id = ?1 ORDER BY added_at")?;
+    let rows = stmt
+        .query_map(params![label_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
+}
+
+/// WhatsApp list types that are filters computed by the app (no stored
+/// membership): they are not kept as labels. (Favorites membership arrives
+/// separately and is stored under the synthetic `favorites_list` label.)
+pub fn computed_list_type(list_type: &str) -> bool {
+    !matches!(list_type, "none" | "custom" | "predefined" | "lead" | "third_party" | "favorites_list")
+}
+
+/// Label edit synced from WhatsApp (`LabelEditAction`). `name` and `color`
+/// keep their stored value when absent.
+pub fn upsert_wa_label(
+    conn: &Connection,
+    wa_id: &str,
+    name: Option<&str>,
+    color: Option<i64>,
+    list_type: Option<&str>,
+    deleted: bool,
+) -> Result<()> {
+    if let Some(t) = list_type
+        && computed_list_type(t)
+    {
+        conn.execute(
+            "UPDATE labels SET deleted = 1, list_type = ?2, updated_at = ?3 WHERE source = 'whatsapp' AND wa_id = ?1",
+            params![wa_id, t, now()],
+        )?;
+        return Ok(());
+    }
+    let name = name.map(str::trim).filter(|n| !n.is_empty());
+    conn.execute(
+        "INSERT INTO labels (source, wa_id, name, color, list_type, deleted, created_at, updated_at)
+         VALUES ('whatsapp', ?1, COALESCE(?2, 'Label ' || ?1), ?3, ?4, ?5, ?6, ?6)
+         ON CONFLICT(source, wa_id) DO UPDATE SET
+            name = COALESCE(?2, labels.name),
+            color = COALESCE(?3, labels.color),
+            list_type = COALESCE(?4, labels.list_type),
+            deleted = ?5,
+            updated_at = ?6",
+        params![wa_id, name, color, list_type, deleted, now()],
+    )?;
+    Ok(())
+}
+
+fn wa_label_id(conn: &Connection, wa_id: &str) -> Result<i64> {
+    // Associations can arrive before the label itself: create a placeholder.
+    conn.execute(
+        "INSERT OR IGNORE INTO labels (source, wa_id, name, created_at, updated_at)
+         VALUES ('whatsapp', ?1, 'Label ' || ?1, ?2, ?2)",
+        params![wa_id, now()],
+    )?;
+    Ok(conn.query_row(
+        "SELECT id FROM labels WHERE source = 'whatsapp' AND wa_id = ?1",
+        params![wa_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Label association synced from WhatsApp (`LabelAssociationAction`).
+pub fn set_wa_label_association(conn: &Connection, wa_id: &str, chat_jid: &str, labeled: bool) -> Result<()> {
+    let id = wa_label_id(conn, wa_id)?;
+    let chat_jid = canonical_jid(conn, chat_jid)?;
+    if labeled {
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_labels (label_id, chat_jid, added_at) VALUES (?1, ?2, ?3)",
+            params![id, chat_jid, now()],
+        )?;
+    } else {
+        conn.execute("DELETE FROM chat_labels WHERE label_id = ?1 AND chat_jid = ?2", params![id, chat_jid])?;
+    }
+    Ok(())
+}
+
+/// The WhatsApp "Favorites" list: each sync carries the whole list.
+pub fn set_wa_favorites(conn: &Connection, jids: &[String]) -> Result<()> {
+    upsert_wa_label(conn, "favorites", Some("Favorites"), None, Some("favorites_list"), false)?;
+    let id = wa_label_id(conn, "favorites")?;
+    conn.execute("DELETE FROM chat_labels WHERE label_id = ?1", params![id])?;
+    for jid in jids {
+        let jid = canonical_jid(conn, jid)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_labels (label_id, chat_jid, added_at) VALUES (?1, ?2, ?3)",
+            params![id, jid, now()],
+        )?;
+    }
+    Ok(())
+}
+
+/// Move organisation data, reactions and edit history from a LID identity to
+/// its phone-number identity (part of `record_lid_mapping`).
+fn move_org_rows(conn: &Connection, lid: &str, pn: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO chats (jid, is_group, pinned_at, mute_until, archived, updated_at)
+         SELECT ?2, 0, pinned_at, mute_until, archived, ?3 FROM chats
+         WHERE jid = ?1 AND (pinned_at IS NOT NULL OR mute_until IS NOT NULL)
+         ON CONFLICT(jid) DO UPDATE SET
+            pinned_at = COALESCE(chats.pinned_at, excluded.pinned_at),
+            mute_until = COALESCE(chats.mute_until, excluded.mute_until)",
+        params![lid, pn, now()],
+    )?;
+    // Rows already present under the phone number win over their LID copies.
+    for (table, col) in [
+        ("chat_labels", "chat_jid"),
+        ("reactions", "chat_jid"),
+        ("reactions", "reactor_jid"),
+        ("message_versions", "chat_jid"),
+        ("pending_mutations", "chat_jid"),
+    ] {
+        conn.execute(&format!("UPDATE OR IGNORE {table} SET {col} = ?2 WHERE {col} = ?1"), params![lid, pn])?;
+        conn.execute(&format!("DELETE FROM {table} WHERE {col} = ?1"), params![lid])?;
+    }
+    Ok(())
+}
+
 /// Messages of a chat, newest first in the query, returned oldest-first.
 pub fn read_chat(
     conn: &Connection,
@@ -890,6 +1674,7 @@ pub fn read_chat(
     let sql = format!(
         "SELECT {MESSAGE_COLS} FROM messages m
          WHERE m.chat_jid = ?1 AND (?2 IS NULL OR m.ts < ?2) AND (?3 IS NULL OR m.ts > ?3)
+           AND m.kind != 'reaction'
          ORDER BY m.ts DESC, m.rowid DESC LIMIT ?4"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -1530,13 +2315,13 @@ mod tests {
             let hits = search_messages(c, &SearchParams { fts_query: &q, chat_jid: None, from_ts: None, to_ts: None, include_groups: true, limit: 10 })?;
             assert_eq!(hits.len(), 1);
 
-            apply_edit(c, "2@s.whatsapp.net", "B", "Sushi tonight?")?;
+            apply_edit(c, "2@s.whatsapp.net", "B", "Sushi tonight?", 25)?;
             let q = fts_query("pizza", false).unwrap();
             assert!(search_messages(c, &SearchParams { fts_query: &q, chat_jid: None, from_ts: None, to_ts: None, include_groups: true, limit: 10 })?.is_empty());
             let q = fts_query("sushi", false).unwrap();
             assert_eq!(search_messages(c, &SearchParams { fts_query: &q, chat_jid: None, from_ts: None, to_ts: None, include_groups: true, limit: 10 })?.len(), 1);
 
-            apply_revoke(c, "2@s.whatsapp.net", "B")?;
+            apply_revoke(c, "2@s.whatsapp.net", "B", 30)?;
             assert!(search_messages(c, &SearchParams { fts_query: &q, chat_jid: None, from_ts: None, to_ts: None, include_groups: true, limit: 10 })?.is_empty());
             Ok(())
         })
@@ -1619,7 +2404,7 @@ mod tests {
 
             // New traffic addressed by LID lands in the phone-number chat.
             insert_message(c, &msg(LID, "L2", "later via lid", 40, false))?;
-            apply_edit(c, LID, "L2", "edited via lid")?;
+            apply_edit(c, LID, "L2", "edited via lid", 41)?;
             let last = get_message(c, Some(PN), "L2")?.unwrap();
             assert_eq!(last.text.as_deref(), Some("edited via lid"));
             assert_eq!(last.wire_chat_jid.as_deref(), Some(LID));
@@ -1720,7 +2505,7 @@ mod tests {
 
             insert_message(c, &NewMessage { kind: "sticker".into(), text: None, ..msg("3@s.whatsapp.net", "S", "", 30, false) })?;
             assert_eq!(get_chat(c, "3@s.whatsapp.net")?.unwrap().last_message_preview.as_deref(), Some("[sticker]"));
-            apply_revoke(c, "3@s.whatsapp.net", "S")?;
+            apply_revoke(c, "3@s.whatsapp.net", "S", 31)?;
             assert_eq!(get_chat(c, "3@s.whatsapp.net")?.unwrap().last_message_preview.as_deref(), Some("(message deleted)"));
 
             // A saved contact name wins; groups never take a sender's name.
@@ -1794,5 +2579,247 @@ mod tests {
         db.with(|c| export_encrypted(c, &dest, &keys.messages_db)).unwrap();
         let copy = Db::open(&dest, &keys.messages_db).unwrap();
         assert_eq!(copy.with(|c| read_chat(c, "1@s.whatsapp.net", None, None, 5)).unwrap().len(), 1);
+    }
+
+    fn search(c: &Connection, q: &str) -> Vec<MessageRow> {
+        let q = fts_query(q, false).unwrap();
+        search_messages(c, &SearchParams { fts_query: &q, chat_jid: None, from_ts: None, to_ts: None, include_groups: true, limit: 10 }).unwrap()
+    }
+
+    #[test]
+    fn edits_and_deletions_keep_history() {
+        const C: &str = "972500000010@s.whatsapp.net";
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            insert_message(c, &msg(C, "E", "meet at five", 100, false))?;
+            assert!(apply_edit(c, C, "E", "meet at six", 110)?);
+            assert!(apply_edit(c, C, "E", "meet at seven", 130)?);
+            // A late (out-of-order) edit becomes an intermediate version only.
+            assert!(apply_edit(c, C, "E", "meet at half past six", 120)?);
+            // Duplicate delivery changes nothing.
+            apply_edit(c, C, "E", "meet at seven", 130)?;
+            let m = get_message(c, Some(C), "E")?.unwrap();
+            assert_eq!(m.text.as_deref(), Some("meet at seven"));
+            assert!(m.edited);
+            let x = message_extras(c, C, &["E".into()])?.remove("E").unwrap();
+            assert_eq!(x.edited_at, Some(130));
+            let texts: Vec<_> = x.previous_versions().map(|v| (v.text.clone().unwrap(), v.valid_from)).collect();
+            assert_eq!(
+                texts,
+                [("meet at five".to_string(), 100), ("meet at six".into(), 110), ("meet at half past six".into(), 120)]
+            );
+            // FTS indexes the current text only.
+            assert_eq!(search(c, "seven").len(), 1);
+            assert!(search(c, "five").is_empty());
+
+            // Deletion keeps the last text out of the index but on record.
+            assert!(apply_revoke(c, C, "E", 140)?);
+            let m = get_message(c, Some(C), "E")?.unwrap();
+            assert!(m.deleted && m.text.is_none());
+            let x = message_extras(c, C, &["E".into()])?.remove("E").unwrap();
+            assert_eq!(x.deleted_at, Some(140));
+            assert_eq!(x.deleted_text(), Some("meet at seven"));
+            assert_eq!(x.previous_versions().count(), 3);
+            assert!(search(c, "seven").is_empty());
+            assert_eq!(get_chat(c, C)?.unwrap().last_message_preview.as_deref(), Some("(message deleted)"));
+
+            // Edits and deletions that arrive before their message wait for it.
+            assert!(!apply_edit(c, C, "LATE", "second draft", 210)?);
+            assert!(!apply_edit(c, C, "LATE", "third draft", 220)?);
+            insert_message(c, &msg(C, "LATE", "first draft", 200, false))?;
+            let m = get_message(c, Some(C), "LATE")?.unwrap();
+            assert_eq!(m.text.as_deref(), Some("third draft"));
+            let x = message_extras(c, C, &["LATE".into()])?.remove("LATE").unwrap();
+            assert_eq!(x.previous_versions().count(), 2);
+            assert!(!apply_revoke(c, C, "GONE", 310)?);
+            insert_message(c, &msg(C, "GONE", "oops wrong chat", 300, false))?;
+            let m = get_message(c, Some(C), "GONE")?.unwrap();
+            assert!(m.deleted);
+            assert_eq!(message_extras(c, C, &["GONE".into()])?["GONE"].deleted_text(), Some("oops wrong chat"));
+            let left: i64 = c.query_row("SELECT count(*) FROM pending_mutations", [], |r| r.get(0))?;
+            assert_eq!(left, 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn reactions_aggregate_on_the_target() {
+        const G: &str = "120363000000000077@g.us";
+        let (_d, db) = temp_db();
+        let react = |c: &Connection, who: Option<&str>, emoji: &str, ts: i64| {
+            apply_reaction(c, &NewReaction {
+                chat_jid: G.into(),
+                target_id: "T".into(),
+                reactor_jid: who.map(str::to_string),
+                from_me: who.is_none(),
+                reactor_name: Some("push".into()),
+                emoji: emoji.into(),
+                ts,
+                reaction_id: None,
+            })
+        };
+        db.with(|c| {
+            insert_message(c, &NewMessage { sender_jid: Some("972500000001@s.whatsapp.net".into()), ..msg(G, "T", "lunch?", 10, false) })?;
+            upsert_contact(c, &ContactUpdate { jid: "972500000001@s.whatsapp.net".into(), full_name: Some("Dana".into()), ..Default::default() })?;
+            react(c, Some("972500000001@s.whatsapp.net"), "👍", 20)?;
+            react(c, None, "👍", 21)?;
+            react(c, Some("972500000002@s.whatsapp.net"), "❤️", 22)?;
+            react(c, Some("972500000003@s.whatsapp.net"), "😂", 23)?;
+            // A changed reaction replaces the earlier one; a removal removes it.
+            react(c, Some("972500000002@s.whatsapp.net"), "😮", 24)?;
+            react(c, Some("972500000003@s.whatsapp.net"), "", 25)?;
+            // An older reaction arriving late does not resurrect anything.
+            assert!(!react(c, Some("972500000003@s.whatsapp.net"), "😂", 23)?);
+            let s = reaction_summary(c, G, "T")?;
+            assert_eq!(
+                s,
+                vec![
+                    ReactionSummary { emoji: "👍".into(), count: 2, reactors: vec!["Dana".into(), "me".into()] },
+                    ReactionSummary { emoji: "😮".into(), count: 1, reactors: vec!["push".into()] },
+                ]
+            );
+            // Reactions are not messages: no unread, no preview, no read_chat line.
+            assert_eq!(read_chat(c, G, None, None, 10)?.len(), 1);
+            assert_eq!(get_chat(c, G)?.unwrap().last_message_preview.as_deref(), Some("lunch?"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_reaction_rows_are_folded_into_reactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        let keys = Keys::derive("test master secret that is at least 32 chars");
+        {
+            // A database as written before this migration.
+            let conn = open_connection(&path, &keys.messages_db).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            for (id, from_me, text, ts) in [("R1", 0, "👍", 20), ("R2", 0, "❤️", 30), ("R3", 1, "😂", 25), ("R4", 1, "(reaction removed)", 26)] {
+                conn.execute(
+                    "INSERT INTO messages (chat_jid, id, sender_jid, from_me, ts, kind, text, quoted_id, source)
+                     VALUES ('5@s.whatsapp.net', ?1, '5@s.whatsapp.net', ?2, ?3, 'reaction', ?4, 'T', 'live')",
+                    params![id, from_me, ts, text],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO messages (chat_jid, id, sender_jid, from_me, ts, kind, text, source)
+                 VALUES ('5@s.whatsapp.net', 'T', '5@s.whatsapp.net', 0, 10, 'text', 'hello', 'live')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chats (jid, unread_count, last_message_at, updated_at) VALUES ('5@s.whatsapp.net', 5, 30, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path, &keys.messages_db).unwrap();
+        db.with(|c| {
+            assert_eq!(read_chat(c, "5@s.whatsapp.net", None, None, 10)?.len(), 1);
+            assert_eq!(get_chat(c, "5@s.whatsapp.net")?.unwrap().unread_count, 1);
+            let s = reaction_summary(c, "5@s.whatsapp.net", "T")?;
+            assert_eq!(s.len(), 1, "{s:?}");
+            assert_eq!(s[0].emoji, "❤️");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn labels_tags_and_categories() {
+        const A: &str = "972500000021@s.whatsapp.net";
+        const B: &str = "972500000022@s.whatsapp.net";
+        const G: &str = "120363000000000021@g.us";
+        const LID: &str = "555000000000021@lid";
+        const PN: &str = "972500000023@s.whatsapp.net";
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            let now = now();
+            insert_message(c, &msg(A, "A1", "hi", now - 100, false))?;
+            insert_message(c, &msg(B, "B1", "old", now - 100 * 86_400, true))?;
+            insert_message(c, &msg(G, "G1", "group", now - 10 * 86_400, false))?;
+            insert_message(c, &msg(LID, "L1", "via lid", now - 50, false))?;
+            upsert_contact(c, &ContactUpdate { jid: A.into(), full_name: Some("Avi".into()), ..Default::default() })?;
+            upsert_contact(c, &ContactUpdate { jid: B.into(), business_name: Some("Shop".into()), ..Default::default() })?;
+
+            // WhatsApp labels: an association may precede the label itself.
+            set_wa_label_association(c, "7", A, true)?;
+            assert_eq!(find_label(c, "Label 7", None)?.unwrap().chats, 1);
+            upsert_wa_label(c, "7", Some("Clients"), Some(3), Some("custom"), false)?;
+            set_wa_label_association(c, "7", LID, true)?;
+            // Computed lists (Unread, Groups, ...) are not stored as labels.
+            upsert_wa_label(c, "8", Some("Unread"), None, Some("unread"), false)?;
+            assert!(find_label(c, "Unread", None)?.is_none());
+            set_wa_favorites(c, &[B.into()])?;
+            // Custom tags.
+            let (fam, created) = ensure_custom_label(c, "  Family ")?;
+            assert!(created);
+            assert_eq!(ensure_custom_label(c, "family")?, (fam, false));
+            assert!(set_custom_tag(c, fam, G, true)?);
+            assert!(!set_custom_tag(c, fam, G, true)?);
+            let wa = find_label(c, "clients", None)?.unwrap();
+            assert!(set_custom_tag(c, wa.id, A, true).is_err(), "WhatsApp labels are read-only");
+            assert!(rename_custom_label(c, wa.id, "x").is_err());
+            assert!(clean_label_name("123").is_err() && clean_label_name(" ").is_err());
+
+            set_chat_pinned(c, A, Some(now))?;
+            set_chat_mute(c, G, Some(-1))?;
+            set_chat_mute(c, B, Some(now - 10))?; // expired
+
+            let by_label = |c: &Connection, l: &str| -> Result<Vec<String>> {
+                let f = ChatFilter { label: Some(l.into()), category: None };
+                Ok(list_chats_filtered(c, None, false, true, true, 50, 0, &f)?.into_iter().map(|ch| ch.jid).collect())
+            };
+            let by_cat = |c: &Connection, cat: &str| -> Result<Vec<String>> {
+                let f = ChatFilter { label: None, category: Some(cat.into()) };
+                let mut v: Vec<String> =
+                    list_chats_filtered(c, None, false, true, true, 50, 0, &f)?.into_iter().map(|ch| ch.jid).collect();
+                v.sort();
+                Ok(v)
+            };
+            assert_eq!(by_label(c, "CLIENTS")?, vec![LID.to_string(), A.to_string()]);
+            assert_eq!(by_label(c, &fam.to_string())?, vec![G.to_string()]);
+            assert_eq!(by_label(c, "Favorites")?, vec![B.to_string()]);
+            assert!(by_label(c, "nope")?.is_empty());
+            assert_eq!(by_cat(c, "group")?, vec![G.to_string()]);
+            assert_eq!(by_cat(c, "saved_contact")?, vec![A.to_string()]);
+            assert_eq!(by_cat(c, "unknown_number")?, vec![LID.to_string(), B.to_string()]);
+            assert_eq!(by_cat(c, "business")?, vec![B.to_string()]);
+            assert_eq!(by_cat(c, "dormant")?, vec![B.to_string()]);
+            assert_eq!(by_cat(c, "active")?, vec![LID.to_string(), A.to_string()]);
+            assert_eq!(by_cat(c, "waiting_for_reply")?.len(), 3);
+            assert_eq!(by_cat(c, "pinned")?, vec![A.to_string()]);
+            assert_eq!(by_cat(c, "muted")?, vec![G.to_string()]);
+            assert!(ChatFilter { label: None, category: Some("bogus".into()) }.sql(now).is_err());
+
+            let a = get_chat(c, A)?.unwrap();
+            let org = chat_org(c, &[A.to_string()])?.remove(A).unwrap();
+            assert_eq!(org.labels, vec!["Clients".to_string()]);
+            assert_eq!(
+                chat_categories(&a, &org, now),
+                ["direct", "saved_contact", "active", "waiting_for_reply", "unread", "pinned"]
+            );
+
+            // The LID chat merges into the phone-number chat, labels and pin included.
+            set_chat_pinned(c, LID, Some(now))?;
+            record_lid_mapping(c, "555000000000021", "972500000023")?;
+            assert_eq!(by_label(c, "Clients")?, vec![PN.to_string(), A.to_string()]);
+            assert!(chat_org(c, &[PN.into()])?[PN].pinned);
+
+            // Deleting a custom tag removes it everywhere.
+            delete_custom_label(c, fam)?;
+            assert!(by_label(c, "Family")?.is_empty());
+            assert_eq!(list_labels(c, false)?.len(), 2);
+            upsert_wa_label(c, "7", None, None, None, true)?;
+            assert_eq!(list_labels(c, false)?.len(), 1);
+            assert_eq!(list_labels(c, true)?.len(), 2);
+            Ok(())
+        })
+        .unwrap();
     }
 }

@@ -19,7 +19,7 @@ use crate::db::{self, Db, PendingSend};
 use crate::ident;
 use crate::media::MediaStore;
 use crate::ratelimit::Limiter;
-use crate::wa::{OutgoingFile, QuoteRef, SentInfo, Wa};
+use crate::wa::{OutgoingFile, QuoteRef, ReactTarget, SentInfo, Wa};
 use crate::webhook::Webhook;
 
 const KV_GROUPS: &str = "groups_enabled";
@@ -67,6 +67,11 @@ pub enum Payload {
         size: u64,
         reply_to: Option<String>,
     },
+    /// Reaction to a message of the target chat; empty `emoji` removes mine.
+    Reaction {
+        message_id: String,
+        emoji: String,
+    },
 }
 
 impl Payload {
@@ -74,12 +79,14 @@ impl Payload {
         match self {
             Payload::Text { .. } => "text",
             Payload::File { .. } => "file",
+            Payload::Reaction { .. } => "reaction",
         }
     }
 
     fn reply_to(&self) -> Option<&str> {
         match self {
             Payload::Text { reply_to, .. } | Payload::File { reply_to, .. } => reply_to.as_deref(),
+            Payload::Reaction { .. } => None,
         }
     }
 
@@ -99,6 +106,12 @@ impl Payload {
                 "size": size,
                 "caption_preview": caption.as_deref().map(|c| c.chars().take(80).collect::<String>()),
                 "reply_to": reply_to,
+            }),
+            Payload::Reaction { message_id, emoji } => json!({
+                "type": "reaction",
+                "message_id": message_id,
+                "emoji": emoji,
+                "removal": emoji.is_empty(),
             }),
         }
     }
@@ -263,6 +276,10 @@ impl Policy {
                 };
                 self.wa.send_file(target, file, quote).await
             }
+            Payload::Reaction { message_id, emoji } => match self.react_target(target, message_id).await {
+                Ok(t) => self.wa.send_reaction(target, t, emoji).await,
+                Err(e) => Err(e),
+            },
         };
         match &result {
             Ok(sent) => {
@@ -295,6 +312,22 @@ impl Policy {
             sender_jid: m.receipt_sender().map(str::to_string),
             id: m.id,
             raw,
+        })
+    }
+
+    async fn react_target(&self, target: &str, id: &str) -> Result<ReactTarget> {
+        let chat = self.wa.storage_chat_jid(target).await;
+        let id_owned = id.to_string();
+        let m = self
+            .db
+            .call(move |c| db::get_message(c, Some(&chat), &id_owned))
+            .await?
+            .ok_or_else(|| anyhow!("message {id} to react to was not found in this chat"))?;
+        Ok(ReactTarget {
+            chat_wire: m.receipt_chat().to_string(),
+            sender_wire: m.receipt_sender().map(str::to_string),
+            from_me: m.from_me,
+            id: m.id,
         })
     }
 
@@ -519,5 +552,9 @@ mod tests {
         assert!(s.contains("\"type\":\"text\""));
         let back: Payload = serde_json::from_str(&s).unwrap();
         assert_eq!(back.kind(), "text");
+        let r = Payload::Reaction { message_id: "M1".into(), emoji: "👍".into() };
+        let back: Payload = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.kind(), "reaction");
+        assert_eq!(back.summary()["emoji"], "👍");
     }
 }
