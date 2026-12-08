@@ -27,13 +27,32 @@ pub struct Options {
     pub phones: bool,
 }
 
-/// Process-wide settings (from `policy.redact_ids` / `policy.redact_phone_numbers`).
+// Tests run in parallel in one process: there the setting is per thread
+// (each `#[tokio::test]` runs its handlers on its own thread).
+#[cfg(test)]
+thread_local! {
+    static LOCAL: std::cell::Cell<Option<Options>> = const { std::cell::Cell::new(None) };
+}
+
+/// Process-wide settings (config defaults, overridden in the dashboard).
 pub fn configure(o: Options) {
-    IDS.store(o.ids, Ordering::Relaxed);
-    PHONES.store(o.phones, Ordering::Relaxed);
+    #[cfg(test)]
+    {
+        LOCAL.set(Some(o));
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        IDS.store(o.ids, Ordering::Relaxed);
+        PHONES.store(o.phones, Ordering::Relaxed);
+    }
 }
 
 pub fn current() -> Options {
+    #[cfg(test)]
+    if let Some(o) = LOCAL.get() {
+        return o;
+    }
     Options {
         ids: IDS.load(Ordering::Relaxed),
         phones: PHONES.load(Ordering::Relaxed),

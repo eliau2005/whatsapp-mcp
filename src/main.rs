@@ -29,6 +29,9 @@ mod webhook;
 #[cfg(test)]
 mod http_tests;
 
+
+/// Version and build (commit) of this binary, e.g. "0.1.0 (a23c454e1f)".
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("WAMCP_BUILD"), ")");
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -45,7 +48,7 @@ use crate::crypto::Keys;
 use crate::db::Db;
 
 #[derive(Parser)]
-#[command(name = "whatsapp-mcp", version, about = "Self-hosted WhatsApp MCP server for Claude")]
+#[command(name = "whatsapp-mcp", version = VERSION, about = "Self-hosted WhatsApp MCP server for Claude")]
 struct Cli {
     /// Path to the TOML config file (default: $WAMCP_CONFIG, ./config.toml, /etc/whatsapp-mcp/config.toml).
     #[arg(long, short, global = true)]
@@ -58,6 +61,8 @@ struct Cli {
 enum Command {
     /// Run the server (default).
     Serve,
+    /// List the MCP tools Claude gets from this binary with this configuration.
+    Tools,
     /// Link WhatsApp via QR code (default) or pairing code. Works with the server
     /// running (talks to it over the loopback control API) or stopped.
     Pair {
@@ -243,6 +248,20 @@ fn main() -> Result<()> {
             Command::Unread { limit, json, account } => unread(config, limit, json, account.as_deref()),
             Command::Backup { action } => backup_cmd(config, action),
             Command::Diag { what: DiagCmd::Media { account } } => diag_media(config, account.as_deref()),
+            Command::Tools => {
+                println!("whatsapp-mcp {VERSION}");
+                let names = mcp::exposed_tools(&config);
+                println!("{} tools exposed to Claude:", names.len());
+                for n in &names {
+                    println!("  {n}");
+                }
+                if config.policy.require_send_confirmation {
+                    println!("Sending is two-step (prepare_send, then confirm_send); send_message and send_file are not exposed.");
+                } else {
+                    println!("WARNING: policy.require_send_confirmation = false: send_message and send_file send directly.");
+                }
+                Ok(())
+            }
             Command::Healthcheck { require_connected } => healthcheck(config, require_connected).await,
             Command::HashPassword | Command::TotpSetup { .. } | Command::GenKey => unreachable!(),
         }
@@ -409,9 +428,16 @@ async fn serve(config: Config) -> Result<()> {
         listen = %config.server.listen,
         public_url = %config.server.public_url,
         "whatsapp-mcp {} ready; MCP endpoint {}/mcp, dashboard {}/admin",
-        env!("CARGO_PKG_VERSION"),
+        VERSION,
         config.server.public_url,
         config.admin_base_url()
+    );
+    let tools = mcp::exposed_tools(&config);
+    tracing::info!(
+        two_step_sending = config.policy.require_send_confirmation,
+        "{} MCP tools exposed: {}",
+        tools.len(),
+        tools.join(", ")
     );
     let router = web::router(app.clone(), shutdown.clone());
     let sd = shutdown.clone();

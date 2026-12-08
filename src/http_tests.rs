@@ -522,12 +522,12 @@ async fn admin_requires_login_and_csrf() {
     assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict") && cookie.contains("Secure"));
     let cookie = cookie.split(';').next().unwrap().to_string();
     let (_, _, page) = send(&h.router, Request::get("/admin").header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await;
-    assert!(page.contains("Group chats"), "{page}");
+    assert!(page.contains("What Claude can see and do"), "{page}");
     let marker = "name=csrf value=\"";
     let start = page.find(marker).unwrap() + marker.len();
     let csrf = page[start..start + page[start..].find('"').unwrap()].to_string();
 
-    assert!(page.contains("<b>0</b> of 1 groups"), "{page}");
+    assert!(page.contains("<b>0</b> of 1 groups shared with Claude"), "{page}");
     let authed = |mut req: Request<Body>| {
         req.headers_mut().insert(header::COOKIE, cookie.parse().unwrap());
         req
@@ -540,9 +540,9 @@ async fn admin_requires_login_and_csrf() {
     // Group list: names escaped, current level selected, searchable.
     let (_, _, groups) = send(&h.router, authed(Request::get("/admin/groups?q=reserve").body(Body::empty()).unwrap())).await;
     assert!(groups.contains("Reserve unit &lt;b&gt;") && groups.contains(G), "{groups}");
-    assert!(groups.contains(r#"<option value="none" selected>"#), "{groups}");
+    assert!(groups.contains(r#"<button name=level value="none" aria-pressed=true>"#), "{groups}");
     let (_, _, none) = send(&h.router, authed(Request::get("/admin/groups?q=nomatch").body(Body::empty()).unwrap())).await;
-    assert!(none.contains("No groups found"), "{none}");
+    assert!(none.contains("No group name or ID contains “nomatch”"), "{none}");
 
     let (status, headers, _) =
         send(&h.router, authed(form("/admin/groups", &[("csrf", &csrf), ("account", "main"), ("jid", G), ("level", "read_write"), ("q", "reserve")]))).await;
@@ -550,7 +550,10 @@ async fn admin_requires_login_and_csrf() {
     assert_eq!(headers.get(header::LOCATION).unwrap(), "/admin/groups?q=reserve");
     assert_eq!(level().await, crate::access::GroupLevel::ReadWrite);
     let (_, _, groups) = send(&h.router, authed(Request::get("/admin/groups").body(Body::empty()).unwrap())).await;
-    assert!(groups.contains(r#"<option value="read_write" selected>"#), "{groups}");
+    assert!(groups.contains(r#"<button name=level value="read_write" aria-pressed=true>"#), "{groups}");
+    // The shared-only filter shows it; nothing else is shared.
+    let (_, _, shared) = send(&h.router, authed(Request::get("/admin/groups?show=shared").body(Body::empty()).unwrap())).await;
+    assert!(shared.contains(G) && shared.contains("1 of 1 groups are shared"), "{shared}");
     let audit = h.acct().db.call(|c| db::recent_audit(c, 10)).await.unwrap();
     assert!(audit.iter().any(|a| a.action == "set_group_access" && a.actor == "admin" && a.status == "read_write"));
 
@@ -823,7 +826,7 @@ async fn admin_manages_accounts_and_connection_access() {
     // Connected apps: grant a connection the new account.
     let (client_id, _) = connect(&h, &["main"]).await;
     let (_, _, page) = send(&h.router, with_cookie(Request::get("/admin/clients").body(Body::empty()).unwrap(), &cookie)).await;
-    assert!(page.contains(&format!("acct_{}", work.id)) && page.contains("acct_main\" value=1 style=\"display:inline;width:auto\" checked"), "{page}");
+    assert!(page.contains(&format!("acct_{}", work.id)) && page.contains("acct_main\" value=1 checked"), "{page}");
     let uri = format!("/admin/clients/{client_id}/accounts");
     let field = format!("acct_{}", work.id);
     let (status, _, _) = send(&h.router, with_cookie(form(&uri, &[("csrf", &csrf), (&field, "1")]), &cookie)).await;
@@ -1498,7 +1501,7 @@ async fn list_media_and_retry_media() {
     let code = current_totp(&h.app);
     let (_, headers, _) = send(&h.router, form("/admin/login", &[("password", PASSWORD), ("totp", &code)])).await;
     let cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
-    let (_, _, page) = send(&h.router, Request::get("/admin").header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await;
+    let (_, _, page) = send(&h.router, Request::get("/admin/media").header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await;
     assert!(page.contains("Recover failed media") && page.contains("id=\"mr-main\""), "{page}");
     assert!(page.contains("Recovery queue: 2 waiting"), "{page}");
     let marker = "name=csrf value=\"";
@@ -2013,7 +2016,7 @@ async fn replies_show_the_quoted_message() {
 async fn admin_manages_transcription() {
     let h = harness().await;
     let (cookie, csrf) = admin_login(&h).await;
-    let (_, _, page) = send(&h.router, Request::get("/admin").header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await;
+    let (_, _, page) = send(&h.router, Request::get("/admin/media").header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await;
     assert!(page.contains("Voice transcription") && page.contains("Google Speech-to-Text (he-IL): <b>not configured</b>"), "{page}");
 
     // Without the CSRF token nothing changes.
@@ -2024,7 +2027,7 @@ async fn admin_manages_transcription() {
     let (status, _) = admin_post(&h, &cookie, "/admin/transcription/google-key", &[("csrf", &csrf), ("action", "set"), ("key", " AIzaSecretKey123 ")]).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert!(h.app.stt.google_key_set());
-    let (_, _, page) = send(&h.router, Request::get("/admin").header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await;
+    let (_, _, page) = send(&h.router, Request::get("/admin/media").header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await;
     assert!(page.contains("API key set") && !page.contains("AIzaSecretKey123"), "the key is never shown back");
     let audit = h.app.server_db.call(|c| db::recent_audit(c, 20)).await.unwrap();
     assert!(audit.iter().any(|a| a.action == "stt_google_key_set" && !a.detail.as_deref().unwrap_or("").contains("AIza")));
@@ -2041,6 +2044,74 @@ async fn admin_manages_transcription() {
     assert!(page.contains("Queued 1 voice note(s)"), "{page}");
     let (_, page) = admin_post(&h, &cookie, "/admin/transcription/backlog", &[("csrf", &csrf), ("days", "x")]).await;
     assert!(page.contains("whole number"));
-    let (_, _, page) = send(&h.router, Request::get("/admin").header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await;
-    assert!(page.contains("0 transcribed · 1 queued"), "{page}");
+    let (_, _, page) = send(&h.router, Request::get("/admin/media").header(header::COOKIE, &cookie).body(Body::empty()).unwrap()).await;
+    assert!(page.contains("<b>0</b> transcribed, <b>1</b> queued"), "{page}");
+}
+
+#[tokio::test]
+async fn privacy_setting_controls_redaction() {
+    const DANA: &str = "972500000051@s.whatsapp.net";
+    let h = harness().await;
+    h.acct()
+        .db
+        .call(|c| {
+            db::insert_message(c, &db::NewMessage {
+                chat_jid: DANA.into(), id: "P1".into(), sender_jid: Some(DANA.into()), ts: 1_700_000_000,
+                kind: "text".into(), text: Some("call 050-123-4567, my ID 123456782".into()), source: "live".into(),
+                ..Default::default()
+            })?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_client, tokens) = obtain_tokens(&h).await;
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let session = mcp_session(&h.router, &access).await;
+    let (_, text) = call_tool(&h.router, &access, &session, "read_chat", json!({"chat": DANA})).await;
+    assert!(text.contains("[phone redacted]") && text.contains("[ID redacted]"), "{text}");
+
+    let (cookie, csrf) = admin_login(&h).await;
+    let page = admin_get(&h, &cookie, "/admin/privacy").await;
+    assert!(page.contains("name=ids value=1 checked") && page.contains("name=phones value=1 checked"), "{page}");
+    // Without the CSRF token nothing changes.
+    let (status, _) = admin_post(&h, &cookie, "/admin/privacy", &[("csrf", "nope"), ("ids", "1")]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Phone numbers visible, ID numbers still hidden.
+    let (status, _) = admin_post(&h, &cookie, "/admin/privacy", &[("csrf", &csrf), ("ids", "1")]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (_, text) = call_tool(&h.router, &access, &session, "read_chat", json!({"chat": DANA})).await;
+    assert!(text.contains("call 050-123-4567") && text.contains("[ID redacted]"), "{text}");
+    let page = admin_get(&h, &cookie, "/admin/privacy").await;
+    assert!(page.contains("name=ids value=1 checked") && !page.contains("name=phones value=1 checked"), "{page}");
+    // Kept across restarts and audited.
+    let (ids, phones) = h
+        .app
+        .server_db
+        .call(|c| Ok((db::kv_get(c, "redact_ids")?, db::kv_get(c, "redact_phone_numbers")?)))
+        .await
+        .unwrap();
+    assert_eq!((ids.as_deref(), phones.as_deref()), (Some("1"), Some("0")));
+    let audit = h.app.server_db.call(|c| db::recent_audit(c, 20)).await.unwrap();
+    assert!(audit.iter().any(|a| a.action == "set_redaction"));
+    // New connections are told what is redacted.
+    let init = mcp(&h.router, &access, None, json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}})).await.2;
+    let instructions = init["result"]["instructions"].as_str().unwrap_or_default().to_string();
+    assert!(instructions.contains("ID numbers inside message content are redacted") && !instructions.contains("phone numbers inside"), "{instructions}");
+    // Everything off.
+    admin_post(&h, &cookie, "/admin/privacy", &[("csrf", &csrf)]).await;
+    let (_, text) = call_tool(&h.router, &access, &session, "read_chat", json!({"chat": DANA})).await;
+    assert!(text.contains("123456782"), "{text}");
+}
+
+#[tokio::test]
+async fn exposed_tools_match_the_router() {
+    // `whatsapp-mcp tools` lists exactly what a connection gets.
+    let h = harness().await;
+    let (_client, tokens) = obtain_tokens(&h).await;
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let session = mcp_session(&h.router, &access).await;
+    let mut listed = tool_names(&h, &access, &session).await;
+    listed.sort();
+    assert_eq!(listed, crate::mcp::exposed_tools(&h.app.cfg));
+    assert!(!listed.iter().any(|t| t == "send_message" || t == "send_file" || t == "mark_read"));
 }

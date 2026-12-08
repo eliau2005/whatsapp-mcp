@@ -15,9 +15,10 @@ before any commit. Tests run offline: WhatsApp is never contacted in tests.
 | `src/wa/convert.rs` | Protobuf message -> stored form. |
 | `src/policy.rs` | **The only send path**: chat access, known-recipient/approval, rate limits, audit; two-step sends (`prepare` / `confirm`). |
 | `src/access.rs` | **Who sees what**: per-group levels (none/read/read_write), excluded chats (drop at ingest, purge), the read/write checks. |
-| `src/admin.rs` | Admin dashboard (`/admin`, tailnet-only in production). |
+| `src/admin.rs` | Admin dashboard (`/admin`, tailnet-only in production). Every signed-in page is `frame(..)` + `layout(..)` (sidebar `NAV`, title, account switcher); styles live in `CSS` in `web.rs`. |
 | `src/oauth.rs` | OAuth 2.1 (DCR, PKCE, password+TOTP consent). |
 | `src/web.rs` | Router, `/health`, signed media URLs. |
+| `src/hebrew.rs` | Hebrew prefix stems for search (`wa_stems`, used by the `messages_fts` triggers; never `'rebuild'` that index). |
 | `src/untrusted.rs` | Wrapping of third-party text for the model; applies `redact.rs` (ID / phone number redaction). |
 | `src/insights.rs` | Analysis tools' logic and rendering (`awaiting_reply`, `chat_stats`, `chat_digest`, summaries); their SQL is in `src/db/insights.rs`. Multi-chat reads filter through `ChatScope` (built by `WhatsAppMcp::read_scope`). |
 | `src/http_tests.rs` | In-process end-to-end tests (OAuth -> MCP tool calls). |
