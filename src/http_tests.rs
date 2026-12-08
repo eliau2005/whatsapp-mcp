@@ -399,7 +399,7 @@ async fn oauth_flow_mcp_tools_and_policies() {
     // mark_read is not offered unless policy.allow_mark_read is enabled.
     assert_eq!(
         tool_names(&h, &access, &session).await,
-        ["confirm_send", "download_media", "list_accounts", "list_chats", "prepare_send", "read_chat", "search_contacts", "search_messages", "send_file", "send_message"]
+        ["cancel_scheduled", "confirm_send", "download_media", "list_accounts", "list_chats", "list_scheduled", "prepare_send", "read_chat", "schedule_message", "search_contacts", "search_messages", "send_file", "send_message"]
     );
     let (err, text) = call_tool(&h.router, &access, &session, "mark_read", json!({"chat": "+15550001111"})).await;
     assert!(err || text.contains("not found") || text.contains("disabled") || text.contains("Unknown"), "{text}");
@@ -878,7 +878,7 @@ async fn two_step_sending() {
     let session = mcp_session(&h.router, &alice).await;
     // Default: only two-step sending is offered.
     let names = tool_names(&h, &alice, &session).await;
-    assert_eq!(names, ["confirm_send", "download_media", "list_accounts", "list_chats", "prepare_send", "read_chat", "search_contacts", "search_messages"]);
+    assert_eq!(names, ["cancel_scheduled", "confirm_send", "download_media", "list_accounts", "list_chats", "list_scheduled", "prepare_send", "read_chat", "schedule_message", "search_contacts", "search_messages"]);
     let (_, text) = call_tool(&h.router, &alice, &session, "send_message", json!({"to": "+15550001111", "text": "hi"})).await;
     assert!(!text.contains("Sent."), "{text}");
 
@@ -1105,4 +1105,260 @@ async fn group_levels_exclusions_and_redaction_end_to_end() {
     assert!(err.to_string().contains("not shared"), "{err}");
     let audit = h.acct().db.call(|c| db::recent_audit(c, 50)).await.unwrap();
     assert!(audit.iter().any(|a| a.action == "exclude_chat" && a.target.as_deref() == Some(SECRET)));
+}
+
+/// Sign in to the dashboard; returns (cookie, csrf).
+async fn admin_get(h: &Harness, cookie: &str, path: &str) -> String {
+    let (status, _, page) = send(&h.router, Request::get(path).header(header::COOKIE, cookie).body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{path}");
+    page
+}
+
+fn inbound(chat: &str, id: &str, ts: i64, text: &str) -> whatsapp_rust::wacore::types::events::InboundMessage {
+    use whatsapp_rust::wacore::types::message::MessageInfo;
+    let mut info = MessageInfo::default();
+    info.source.chat = chat.parse().unwrap();
+    info.source.sender = chat.parse().unwrap();
+    info.id = whatsapp_rust::wacore_binary::MessageId::from(id);
+    info.timestamp = whatsapp_rust::time::from_secs(ts).unwrap();
+    whatsapp_rust::wacore::types::events::InboundMessage::builder()
+        .message(Arc::new(<whatsapp_rust::waproto::whatsapp::Message as whatsapp_rust::prelude::MessageBuilderExt>::text(text)))
+        .info(Arc::new(info))
+        .build()
+}
+
+fn batch(
+    msgs: Vec<whatsapp_rust::wacore::types::events::InboundMessage>,
+    origin: whatsapp_rust::wacore::types::events::BatchOrigin,
+) -> whatsapp_rust::prelude::Event {
+    whatsapp_rust::prelude::Event::Messages(
+        whatsapp_rust::wacore::types::events::MessageBatch::builder()
+            .messages(Arc::from(msgs))
+            .origin(origin)
+            .build(),
+    )
+}
+
+/// Reads on the phone reach the server through every path the library
+/// offers, including a receipt that overtakes its message, and show up in
+/// list_chats and the admin "Unread" view.
+#[tokio::test]
+async fn read_sync_end_to_end() {
+    use crate::readsync::tests::{chat_read_event, receipt};
+    use whatsapp_rust::prelude::Event;
+    use whatsapp_rust::wacore::types::events::BatchOrigin;
+    use whatsapp_rust::wacore::types::presence::ReceiptType;
+    const PEER: &str = "15550003333@s.whatsapp.net";
+    const OWN: &str = "15550009999@s.whatsapp.net";
+    let t0 = db::now() - 3600;
+
+    let h = harness().await;
+    let (_, tokens) = obtain_tokens(&h).await;
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let session = mcp_session(&h.router, &access).await;
+    let wa = h.acct().wa.clone();
+    let unread_list = |args: Value| {
+        let (router, access, session) = (h.router.clone(), access.clone(), session.clone());
+        async move { call_tool(&router, &access, &session, "list_chats", args).await.1 }
+    };
+
+    // Two messages arrive live.
+    wa.handle_event_for_test(batch(vec![inbound(PEER, "A", t0, "first"), inbound(PEER, "B", t0 + 10, "second")], BatchOrigin::Live))
+        .await
+        .unwrap();
+    let text = unread_list(json!({"unread_only": true})).await;
+    assert!(text.contains("unread=2"), "{text}");
+
+    // The owner opens the chat on the phone: read-self receipt for the newest.
+    wa.handle_event_for_test(Event::Receipt(receipt(ReceiptType::ReadSelf, PEER, OWN, true, &["B"]))).await.unwrap();
+    let text = unread_list(json!({"unread_only": true})).await;
+    assert!(text.contains("No chats found"), "read on the phone clears the chat here: {text}");
+
+    // After a reconnect the receipt is dispatched before the offline batch holding its message.
+    wa.handle_event_for_test(Event::Receipt(receipt(ReceiptType::ReadSelf, PEER, OWN, true, &["C"]))).await.unwrap();
+    wa.handle_event_for_test(batch(vec![inbound(PEER, "C", t0 + 20, "while offline")], BatchOrigin::OfflineDrain))
+        .await
+        .unwrap();
+    let text = unread_list(json!({"unread_only": true})).await;
+    assert!(text.contains("No chats found"), "early receipt applied on arrival: {text}");
+
+    // A new message stays unread until the chat is marked read from the phone's chat list.
+    wa.handle_event_for_test(batch(vec![inbound(PEER, "D", t0 + 30, "new")], BatchOrigin::Live)).await.unwrap();
+    let (_, chat) = call_tool(&h.router, &access, &session, "read_chat", json!({"chat": PEER})).await;
+    assert!(chat.contains("id=D incoming from=+15550003333 kind=text (unread)"), "{chat}");
+    assert!(!chat.contains("id=C incoming from=+15550003333 kind=text (unread)"), "{chat}");
+    wa.handle_event_for_test(Event::MarkChatAsReadUpdate(chat_read_event(PEER, true, Some(t0 + 30), &[], Some(db::now() * 1000), false)))
+        .await
+        .unwrap();
+    let text = unread_list(json!({"unread_only": true})).await;
+    assert!(text.contains("No chats found"), "{text}");
+    // ...and "mark as unread" there shows up too.
+    wa.handle_event_for_test(Event::MarkChatAsReadUpdate(chat_read_event(PEER, false, None, &[], Some((db::now() + 5) * 1000), false)))
+        .await
+        .unwrap();
+    let text = unread_list(json!({"unread_only": true})).await;
+    assert!(text.contains("unread=1"), "{text}");
+
+    // The admin view shows the unread chat and the last sync events.
+    let (cookie, _) = admin_login(&h).await;
+    let page = admin_get(&h, &cookie, "/admin/unread").await;
+    assert!(page.contains("+15550003333"), "{page}");
+    assert!(page.contains("Last read receipt from the phone"));
+    assert!(page.contains("ReadSelf"), "last receipt is recorded: {page}");
+    assert!(page.contains("Re-sync chat read/unread state"));
+
+    // Local clean-up of a stale chat (no receipt is sent).
+    let (cookie, csrf) = admin_login(&h).await;
+    let mut req = form("/admin/unread/clear", &[("csrf", &csrf), ("jid", PEER)]);
+    req.headers_mut().insert(header::COOKIE, cookie.parse().unwrap());
+    let (status, _, _) = send(&h.router, req).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let text = unread_list(json!({"unread_only": true})).await;
+    assert!(text.contains("No chats found"), "{text}");
+    let audit = h.acct().db.call(|c| db::recent_audit(c, 10)).await.unwrap();
+    assert!(audit.iter().any(|a| a.action == "mark_read_locally"));
+}
+
+/// schedule_message / list_scheduled / cancel_scheduled, the scheduler's
+/// send path through Policy::submit, the grace window and the dashboard.
+#[tokio::test]
+async fn scheduled_messages_end_to_end() {
+    const KNOWN: &str = "15550001111@s.whatsapp.net";
+    let h = harness().await;
+    let (client_id, tokens) = obtain_tokens(&h).await;
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let session = mcp_session(&h.router, &access).await;
+    let call = |name: &'static str, args: Value| {
+        let (router, access, session) = (h.router.clone(), access.clone(), session.clone());
+        async move { call_tool(&router, &access, &session, name, args).await }
+    };
+    let id_of = |text: &str| {
+        let start = text.find("id=sch_").expect("id in output") + 3;
+        text[start..].split_whitespace().next().unwrap().to_string()
+    };
+    h.acct()
+        .db
+        .call(|c| {
+            db::insert_message(c, &db::NewMessage {
+                chat_jid: KNOWN.into(), id: "K1".into(), sender_jid: Some(KNOWN.into()), ts: db::now() - 60,
+                kind: "text".into(), text: Some("hi".into()), source: "live".into(), ..Default::default()
+            })?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // A known recipient, relative time: a clear preview, nothing sent.
+    let (err, text) = call("schedule_message", json!({"to": "+1 555 000 1111", "text": "Happy birthday!", "at": "in 2h"})).await;
+    assert!(!err, "{text}");
+    assert!(text.starts_with("Scheduled (not sent yet). id=sch_"), "{text}");
+    assert!(text.contains("Asia/Jerusalem") && text.contains("Happy birthday!") && text.contains("cancel_scheduled"), "{text}");
+    assert!(!text.contains("NOTE"), "{text}");
+    let birthday = id_of(&text);
+
+    // An unknown recipient: scheduled, with a clear warning that approval will be needed.
+    let (err, text) = call("schedule_message", json!({"to": "+44 7700 900123", "text": "hello stranger", "at": "tomorrow 09:00"})).await;
+    assert!(!err, "{text}");
+    assert!(text.contains("NOTE") && text.contains("approval"), "{text}");
+    let stranger = id_of(&text);
+
+    // Invalid requests are refused up front.
+    let (err, text) = call("schedule_message", json!({"to": KNOWN, "text": "x", "at": "2020-01-01 10:00"})).await;
+    assert!(err && text.contains("in the past"), "{text}");
+    let (err, text) = call("schedule_message", json!({"to": KNOWN, "text": "x", "at": "whenever"})).await;
+    assert!(err && text.contains("cannot parse"), "{text}");
+    let (err, text) = call("schedule_message", json!({"to": KNOWN, "text": "x", "at": "in 1h", "reply_to_message_id": "NOPE"})).await;
+    assert!(err && text.contains("not found"), "{text}");
+    // Groups need read_write access, like an immediate send.
+    const G: &str = "120363000000000001@g.us";
+    let (err, text) = call("schedule_message", json!({"to": G, "text": "x", "at": "in 1h"})).await;
+    assert!(err && text.contains("not shared"), "{text}");
+    h.acct().db.call(|c| crate::access::set_group_level(c, G, crate::access::GroupLevel::Read, "test")).await.unwrap();
+    let (err, text) = call("schedule_message", json!({"to": G, "text": "x", "at": "in 1h"})).await;
+    assert!(err && text.contains("Not scheduled"), "read-only group: {text}");
+
+    let (err, text) = call("list_scheduled", json!({})).await;
+    assert!(!err, "{text}");
+    assert!(text.contains("2 scheduled message(s)") && text.contains(&birthday) && text.contains(&stranger), "{text}");
+
+    // Cancel, once.
+    let (err, text) = call("cancel_scheduled", json!({"id": birthday})).await;
+    assert!(!err && text.contains("Cancelled"), "{text}");
+    let (err, text) = call("cancel_scheduled", json!({"id": birthday})).await;
+    assert!(err && text.contains("status is cancelled"), "{text}");
+    let (_, text) = call("list_scheduled", json!({"include_finished": true})).await;
+    assert!(text.contains("status=cancelled"), "{text}");
+
+    let acct = h.acct();
+    let cfg = h.app.cfg.clone();
+    let make_due = |id: String, ago: i64| {
+        let db = acct.db.clone();
+        async move {
+            db.call(move |c| {
+                c.execute("UPDATE scheduled_messages SET due_at = ?2 WHERE id = ?1", rusqlite::params![id, db::now() - ago])?;
+                Ok(())
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let status_of = |id: String| {
+        let db = acct.db.clone();
+        async move { db.call(move |c| Ok(crate::schedule::get(c, &id)?.unwrap())).await.unwrap() }
+    };
+
+    // Due: the unknown recipient goes through Policy::submit and is parked for approval.
+    make_due(stranger.clone(), 5).await;
+    let changed = crate::schedule::run_due_with(&acct, &cfg, true).await.unwrap();
+    assert_eq!(changed, vec![(stranger.clone(), "pending_approval".to_string())]);
+    let pending = acct.db.call(|c| db::list_pending(c, true, 10)).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].target_jid, "447700900123@s.whatsapp.net");
+    assert_eq!(pending[0].actor, format!("oauth:{client_id} (scheduled {stranger})"));
+    assert!(status_of(stranger.clone()).await.result.unwrap().contains("approval_id=ap_"));
+
+    // Due while WhatsApp is down: kept and retried within the grace window, then missed.
+    let (_, text) = call("schedule_message", json!({"to": KNOWN, "text": "running late", "at": "in 30m"})).await;
+    let late = id_of(&text);
+    make_due(late.clone(), 10).await;
+    assert!(crate::schedule::run_due(&acct, &cfg).await.unwrap().is_empty());
+    assert_eq!(status_of(late.clone()).await.status, "scheduled");
+    // (Connected, but the send cannot be attempted: nothing went out, so it is retried.)
+    assert!(crate::schedule::run_due_with(&acct, &cfg, true).await.unwrap().is_empty());
+    let row = status_of(late.clone()).await;
+    assert_eq!((row.status.as_str(), row.attempts), ("scheduled", 1));
+    assert!(row.result.unwrap().starts_with("will retry"));
+    make_due(late.clone(), cfg.schedule.grace_secs as i64 + 10).await;
+    let changed = crate::schedule::run_due(&acct, &cfg).await.unwrap();
+    assert_eq!(changed, vec![(late.clone(), "missed".to_string())]);
+
+    // A crash mid-send is never retried.
+    let (_, text) = call("schedule_message", json!({"to": KNOWN, "text": "crash", "at": "in 3h"})).await;
+    let crashed = id_of(&text);
+    let c2 = crashed.clone();
+    acct.db.call(move |c| { c.execute("UPDATE scheduled_messages SET status = 'sending' WHERE id = ?1", [c2])?; Ok(()) }).await.unwrap();
+    assert_eq!(acct.db.call(|c| crate::schedule::recover_interrupted(c)).await.unwrap(), 1);
+    assert_eq!(status_of(crashed).await.status, "interrupted");
+
+    // Everything is audited.
+    let audit = acct.db.call(|c| db::recent_audit(c, 100)).await.unwrap();
+    let has = |action: &str, status: &str| audit.iter().any(|a| a.action == action && a.status == status);
+    assert!(has("schedule_message", "scheduled"));
+    assert!(has("cancel_scheduled", "cancelled"));
+    assert!(has("scheduled_send", "pending_approval"));
+    assert!(has("scheduled_send", "missed"));
+    assert!(has("scheduled_send", "interrupted"));
+    assert!(has("send_text", "pending_approval"), "the send itself went through the policy");
+
+    // Dashboard: list and cancel.
+    let (_, text) = call("schedule_message", json!({"to": KNOWN, "text": "from the dashboard", "at": "in 4h"})).await;
+    let dash = id_of(&text);
+    let (cookie, csrf) = admin_login(&h).await;
+    let page = admin_get(&h, &cookie, "/admin/scheduled").await;
+    assert!(page.contains("from the dashboard") && page.contains(&dash) && page.contains("missed"), "{page}");
+    let mut req = form(&format!("/admin/scheduled/{dash}/cancel"), &[("csrf", &csrf)]);
+    req.headers_mut().insert(header::COOKIE, cookie.parse().unwrap());
+    let (status, _, _) = send(&h.router, req).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(status_of(dash).await.status, "cancelled");
 }

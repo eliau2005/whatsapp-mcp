@@ -15,7 +15,9 @@ mod media;
 mod oauth;
 mod policy;
 mod ratelimit;
+mod readsync;
 mod redact;
+mod schedule;
 mod untrusted;
 mod wa;
 mod web;
@@ -85,6 +87,19 @@ enum Command {
         action: ExcludeCmd,
         /// Account (name, id or phone number); needed when there are several.
         #[arg(long, global = true)]
+        account: Option<String>,
+    },
+    /// Show chats with unread messages and the state of read synchronisation
+    /// with the phone (works while the server runs).
+    Unread {
+        /// Maximum chats to list.
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+        /// Account (name, id or phone number); needed when there are several.
+        #[arg(long)]
         account: Option<String>,
     },
     /// Manage numbers that may be messaged without prior history.
@@ -206,6 +221,7 @@ fn main() -> Result<()> {
             Command::Groups { action, account } => groups(config, action, account.as_deref()),
             Command::Exclude { action, account } => exclude(config, action, account.as_deref()),
             Command::Allowlist { action, account } => allowlist(config, action, account.as_deref()),
+            Command::Unread { limit, json, account } => unread(config, limit, json, account.as_deref()),
             Command::Backup { action } => backup_cmd(config, action),
             Command::Healthcheck { require_connected } => healthcheck(config, require_connected).await,
             Command::HashPassword | Command::TotpSetup { .. } | Command::GenKey => unreachable!(),
@@ -319,6 +335,9 @@ async fn serve(config: Config) -> Result<()> {
     // Server registry (migrating a single-account data directory) and one
     // WhatsApp runtime per account.
     let app = accounts::bootstrap(config.clone(), keys, webhook, admin, shutdown.clone()).await?;
+
+    // Scheduled messages (every account).
+    schedule::spawn(app.clone(), shutdown.clone());
 
     // Periodic limiter cleanup.
     {
@@ -626,6 +645,45 @@ fn groups(config: Config, action: GroupsCmd, account: Option<&str>) -> Result<()
         println!("(account: {})", row.label);
         Ok(())
     })
+}
+
+fn unread(config: Config, limit: i64, as_json: bool, account: Option<&str>) -> Result<()> {
+    let secrets = config.secrets()?;
+    let keys = Keys::derive(&secrets.db_key);
+    let (_row, db) = open_account_cli(&config, &keys, account)?;
+    let o = db.with(|c| readsync::overview(c, limit.max(1)))?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&o)?);
+        return Ok(());
+    }
+    let ts = |t: Option<i64>| t.map(mcp::fmt_ts).unwrap_or_else(|| "-".into());
+    println!("{} chat(s) with {} unread message(s)\n", o.unread_chats, o.unread_messages);
+    println!("{:<34} {:>6}  {:<24} {:<24} name", "chat", "unread", "oldest unread", "read on phone up to");
+    for c in &o.chats {
+        println!(
+            "{:<34} {:>6}  {:<24} {:<24} {}",
+            c.jid,
+            c.unread,
+            ts(c.oldest_unread_at),
+            ts(c.read_until),
+            c.name.as_deref().unwrap_or("")
+        );
+    }
+    println!("\nRead sync:");
+    println!("  reads waiting for their message: {}", o.markers_waiting);
+    println!("  reads known by message id:       {}", o.markers_applied);
+    println!("  event counters:                  {}", o.counters);
+    for (label, v) in [
+        ("last read receipt from the phone", &o.last_self_receipt),
+        ("last chat read/unread (app state)", &o.last_app_state_read),
+        ("last app-state sync failure", &o.last_app_state_failure),
+    ] {
+        match v {
+            Some(v) => println!("  {label}: {} {}", ts(v["at"].as_i64()), v),
+            None => println!("  {label}: never"),
+        }
+    }
+    Ok(())
 }
 
 fn exclude(config: Config, action: ExcludeCmd, account: Option<&str>) -> Result<()> {

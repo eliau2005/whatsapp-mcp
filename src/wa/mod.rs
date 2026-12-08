@@ -570,6 +570,36 @@ impl Wa {
         Ok(())
     }
 
+    /// Whether the client is connected right now (sends would be attempted).
+    pub fn is_connected(&self) -> bool {
+        self.inner.connected_client().is_ok()
+    }
+
+    /// Re-fetch the app-state collections that carry chat read/unread marks
+    /// as a snapshot, replaying every `markChatAsRead` (admin repair tool).
+    pub async fn resync_app_state(&self) -> Result<String> {
+        use whatsapp_rust::WAPatchName;
+        use whatsapp_rust::AppStateResyncMode;
+        let client = self.connected_client()?;
+        let report = client
+            .resync_app_state(
+                [WAPatchName::Regular, WAPatchName::RegularLow, WAPatchName::RegularHigh],
+                AppStateResyncMode::Snapshot,
+            )
+            .await
+            .map_err(|e| anyhow!("app-state resync failed: {e}"))?;
+        Ok(format!(
+            "synced: {:?}; fatal: {:?}; retryable: {:?}; skipped: {:?}",
+            report.synced, report.fatal, report.retryable, report.skipped
+        ))
+    }
+
+    /// Run the event handler on one event (tests drive read sync through it).
+    #[cfg(test)]
+    pub async fn handle_event_for_test(&self, event: Event) -> Result<()> {
+        self.inner.process_event(Arc::new(event)).await
+    }
+
     /// Download (or retry) a message's media right now.
     pub async fn download_media_now(&self, rowid: i64) -> Result<()> {
         self.inner.download_media(rowid).await
@@ -844,6 +874,12 @@ impl Inner {
             tokio::select! {
                 _ = tick.tick() => {}
                 _ = shutdown.cancelled() => return,
+            }
+            let ttl = self.cfg.whatsapp.read_marker_ttl_days as i64 * 86_400;
+            if let Ok(n) = self.db.call(move |c| crate::readsync::prune_markers(c, ttl)).await
+                && n > 0
+            {
+                tracing::debug!(pruned = n, "expired read markers");
             }
             if let Ok(files) = self.db.call(|c| db::expire_pending(c)).await {
                 for f in files {
@@ -1125,48 +1161,31 @@ impl Inner {
             Event::MarkChatAsReadUpdate(u) => {
                 // App-state sync: the owner marked the chat read/unread on another
                 // device (e.g. from the chat list). A read carries the range it covers.
-                let jid = u.jid.to_non_ad_string();
-                let range = u.action.message_range.as_option();
-                let until = range.and_then(|r| r.last_message_timestamp).map(normalize_epoch);
-                let ids: Vec<String> = range
-                    .map(|r| {
-                        r.messages
-                            .iter()
-                            .filter_map(|m| m.key.as_option().and_then(|k| k.id.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                tracing::info!(target: "receipts", kind = "app_state_mark_chat_as_read", chat = %jid,
-                    read = ?u.action.read, until = ?until, listed = ids.len(), from_full_sync = u.from_full_sync);
-                match u.action.read {
-                    Some(true) => {
-                        let n = self
-                            .db
-                            .call(move |c| db::mark_chat_read_until(c, &jid, until, &ids))
-                            .await?;
-                        tracing::info!(target: "receipts", marked_read = n, "chat marked read on another device");
-                    }
-                    Some(false) => self.db.call(move |c| db::mark_chat_unread_local(c, &jid)).await?,
-                    None => {}
-                }
+                let action = crate::readsync::classify_mark_chat_as_read(u);
+                tracing::info!(target: "receipts", kind = "app_state_mark_chat_as_read", chat = %action.chat,
+                    read = ?action.read, until = ?action.until, listed = action.ids.len(),
+                    action_ts = ?action.action_ts, from_full_sync = action.from_full_sync);
+                self.handle_chat_read(action).await?;
             }
             Event::Receipt(r) => {
-                use whatsapp_rust::wacore::types::presence::ReceiptType;
-                let chat = r.source.chat.to_non_ad_string();
-                tracing::info!(target: "receipts", kind = ?r.r#type, chat = %chat,
+                tracing::info!(target: "receipts", kind = ?r.r#type, chat = %r.source.chat.to_non_ad_string(),
                     sender = %r.source.sender.to_non_ad_string(), from_me = r.source.is_from_me,
                     ids = r.message_ids.len(), offline = r.offline, "receipt");
-                // Read on another of the owner's devices (sent even when read
-                // receipts are turned off in privacy settings). The library
-                // re-addresses these to the peer's chat as ReadSelf/PlayedSelf.
-                if matches!(r.r#type, ReceiptType::ReadSelf | ReceiptType::PlayedSelf) {
-                    let ids: Vec<String> = r.message_ids.iter().map(|i| i.to_string()).collect();
-                    let n = self
-                        .db
-                        .call(move |c| db::mark_ids_read_anywhere(c, &chat, &ids))
-                        .await?;
-                    tracing::info!(target: "receipts", marked_read = n, "messages read on another device");
+                if let Some(alt) = &r.source.sender_alt {
+                    let pairs = lid_pn_pair(&r.source.sender.to_non_ad_string(), &alt.to_non_ad_string());
+                    self.learn_mappings(pairs.into_iter().collect()).await;
                 }
+                if let Some(rr) = crate::readsync::classify_receipt(r, &self.own_jids()) {
+                    self.handle_read_receipt(rr).await?;
+                }
+            }
+            Event::AppStateSyncFailed(f) => {
+                // Without app-state sync, chats marked read/unread from the chat
+                // list on the phone are not mirrored here (receipts still are).
+                tracing::warn!(target: "receipts", fatal = ?f.fatal, retryable = ?f.retryable,
+                    skipped = ?f.skipped, "app-state sync failed");
+                let detail = serde_json::json!({ "fatal": f.fatal, "retryable": f.retryable, "skipped": f.skipped });
+                self.db.call(move |c| crate::readsync::note_event(c, "app_state_failure", &detail)).await?;
             }
             Event::ArchiveUpdate(u) => {
                 let jid = u.jid.to_non_ad_string();
@@ -1182,6 +1201,71 @@ impl Inner {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// The account's own JIDs (phone number and LID), for recognising reads
+    /// made on the owner's other devices.
+    fn own_jids(&self) -> Vec<String> {
+        let Some(client) = self.client() else { return Vec::new() };
+        [client.pn(), client.lid()]
+            .into_iter()
+            .flatten()
+            .map(|j| j.to_non_ad_string())
+            .collect()
+    }
+
+    /// A read reported by a receipt (see [`crate::readsync`]).
+    async fn handle_read_receipt(&self, rr: crate::readsync::ReadReceipt) -> Result<()> {
+        if let Some(chat) = rr.chat.as_deref().filter(|c| c.ends_with("@lid")) {
+            self.resolve_lid(chat).await;
+        }
+        let applied = self
+            .db
+            .call(move |c| {
+                let tx = c.transaction()?;
+                let applied = crate::readsync::apply_read_receipt(&tx, &rr)?;
+                if rr.certain || applied.matched > 0 {
+                    crate::readsync::note_event(
+                        &tx,
+                        "receipt",
+                        &serde_json::json!({ "chat": rr.chat, "kind": rr.kind, "ids": rr.ids.len(),
+                            "offline": rr.offline, "certain": rr.certain, "applied": applied }),
+                    )?;
+                }
+                tx.commit()?;
+                Ok(applied)
+            })
+            .await?;
+        if applied != crate::readsync::Applied::default() {
+            tracing::info!(target: "receipts", marked_read = applied.marked_read, matched = applied.matched,
+                remembered = applied.remembered, "messages read on another device");
+        }
+        Ok(())
+    }
+
+    /// An app-state `markChatAsRead` mutation (see [`crate::readsync`]).
+    async fn handle_chat_read(&self, action: crate::readsync::ChatRead) -> Result<()> {
+        if action.chat.ends_with("@lid") {
+            self.resolve_lid(&action.chat).await;
+        }
+        let applied = self
+            .db
+            .call(move |c| {
+                let tx = c.transaction()?;
+                let applied = crate::readsync::apply_chat_read(&tx, &action)?;
+                crate::readsync::note_event(
+                    &tx,
+                    "app_state",
+                    &serde_json::json!({ "chat": action.chat, "read": action.read, "until": action.until,
+                        "from_full_sync": action.from_full_sync, "applied": applied }),
+                )?;
+                tx.commit()?;
+                Ok(applied)
+            })
+            .await?;
+        tracing::info!(target: "receipts", marked_read = applied.marked_read, remembered = applied.remembered,
+            "chat read state synced from another device");
         Ok(())
     }
 
@@ -1434,8 +1518,8 @@ impl Inner {
                 for (jid, name) in &batch.chat_names {
                     db::upsert_chat_name(&tx, jid, name)?;
                 }
-                for (jid, _unread, archived, ts) in &batch.chat_meta {
-                    db::set_chat_meta(&tx, jid, None, *archived, *ts)?;
+                for m in &batch.chat_meta {
+                    db::set_chat_meta(&tx, &m.jid, None, m.archived, m.last_activity)?;
                 }
                 for c in &batch.name_hints {
                     db::fill_contact_names(&tx, c)?;
@@ -1451,11 +1535,10 @@ impl Inner {
                         pending.push(rowid);
                     }
                 }
-                // WhatsApp's unread counts, applied once the messages exist.
-                for (jid, unread, _, _) in &batch.chat_meta {
-                    if let Some(n) = unread {
-                        db::apply_unread_count(&tx, jid, *n)?;
-                    }
+                // WhatsApp's unread counts, applied once the messages exist, to
+                // the messages the snapshot covered.
+                for m in &batch.chat_meta {
+                    crate::readsync::apply_history_unread(&tx, &m.jid, m.unread, m.marked_unread, m.last_message_ts)?;
                 }
                 tx.commit()?;
                 Ok(pending)
@@ -1467,11 +1550,6 @@ impl Inner {
         }
         Ok(())
     }
-}
-
-/// App-state timestamps are seconds; tolerate milliseconds.
-fn normalize_epoch(t: i64) -> i64 {
-    if t > 100_000_000_000 { t / 1000 } else { t }
 }
 
 /// `(lid_user, phone_user)` if one JID is a LID and the other a phone number.
@@ -1486,8 +1564,17 @@ fn contact_base(jid: &str) -> db::ContactUpdate {
     db::ContactUpdate::for_jid(jid)
 }
 
-/// (chat jid, unread count, archived, last activity timestamp)
-type ChatMeta = (String, Option<i64>, Option<bool>, Option<i64>);
+/// Per-conversation metadata from a history sync chunk.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct ChatMeta {
+    jid: String,
+    unread: Option<i64>,
+    marked_unread: bool,
+    archived: Option<bool>,
+    last_activity: Option<i64>,
+    /// Time of the chat's last message when the phone built the snapshot.
+    last_message_ts: Option<i64>,
+}
 
 #[derive(Default)]
 struct HistoryBatch {
@@ -1591,14 +1678,20 @@ fn build_history_batch(
             c.username = nonempty(&conv.username);
             b.name_hints.push(c);
         }
-        b.chat_meta.push((
-            chat.clone(),
-            conv.unread_count.map(i64::from),
-            conv.archived,
-            conv.conversation_timestamp
-                .or(conv.last_msg_timestamp)
-                .map(|t| t as i64),
-        ));
+        b.chat_meta.push(ChatMeta {
+            jid: chat.clone(),
+            unread: conv.unread_count.map(i64::from),
+            marked_unread: conv.marked_as_unread.unwrap_or(false),
+            archived: conv.archived,
+            last_activity: conv.conversation_timestamp.or(conv.last_msg_timestamp).map(|t| t as i64),
+            last_message_ts: conv.last_msg_timestamp.map(|t| t as i64).or_else(|| {
+                conv.messages
+                    .iter()
+                    .filter_map(|m| m.message.as_option()?.message_timestamp)
+                    .max()
+                    .map(|t| t as i64)
+            }),
+        });
         for hm in &conv.messages {
             let Some(w) = hm.message.as_option() else { continue };
             let Some(key) = w.key.as_option() else { continue };
@@ -1734,7 +1827,8 @@ mod tests {
         assert_eq!(b.messages[0].text.as_deref(), Some("old message"));
         assert_eq!(b.messages[0].sender_jid.as_deref(), Some("15550001111@s.whatsapp.net"));
         assert_eq!(b.chat_names, vec![("15550001111@s.whatsapp.net".into(), "Alice".into())]);
-        assert_eq!(b.chat_meta[0].1, Some(2));
+        assert_eq!(b.chat_meta[0].unread, Some(2));
+        assert_eq!(b.chat_meta[0].last_message_ts, Some(1_700_000_000));
         // The sender's name on the message is kept as a gap-filling hint.
         assert_eq!(b.name_hints.len(), 1);
         assert_eq!(b.name_hints[0].push_name.as_deref(), Some("Alice P"));

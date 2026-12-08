@@ -116,6 +116,9 @@ Run it as an unprivileged user (e.g. a systemd unit with `User=whatsapp-mcp`, `D
 | `download_media` | **Images** come back directly as image content. Other files come back as a **signed URL** valid for `media.signed_url_ttl_secs` (default 5 min). |
 | `list_accounts` | The WhatsApp accounts this connection may use (name, phone number, state). |
 | `mark_read` | Send read receipts for specific messages or everything unread in a chat. **Disabled by default** (`policy.allow_mark_read`): the tool isn't offered to Claude unless you enable it, so reading chats through Claude never turns your blue ticks on. |
+| `schedule_message` | Schedule a text (optionally a reply) for later: ISO 8601 with offset, a local `YYYY-MM-DD HH:MM` / `tomorrow 08:30` / `18:00` in `schedule.timezone` (default `Asia/Jerusalem`), or relative (`in 2h`, `in 1h 30m`). Returns a preview and an id. Unknown recipients are flagged at once: at the due time the message waits for your approval. |
+| `list_scheduled` | Scheduled messages and their status (`scheduled`, `sent`, `pending_approval`, `failed`, `missed`, `cancelled`, `interrupted`). |
+| `cancel_scheduled` | Cancel a scheduled message that has not been sent yet. |
 
 Recipients can be given as `+15551234567`, `15551234567`, or a JID (`...@s.whatsapp.net`, `...@g.us`,
 `...@lid`).
@@ -153,6 +156,28 @@ messages), as do contact sync actions and live messages.
   `session.db`, `media/` and `staging/` move into `accounts/main/` as the account **main** (keeping
   their keys), OAuth clients and tokens move to `server.db`, and every existing connection keeps
   access to *main*. The migration is idempotent and resumes if interrupted. Take a backup first.
+### Scheduled messages
+
+Scheduled messages are stored per account in the encrypted database and survive restarts. A
+background scheduler (every `schedule.poll_secs`) sends each one at its due time **through the same
+send policy as `send_message`**: group access, approval for unknown recipients, rate limits and the
+audit log are applied at send time (the recipient is also checked when scheduling). If the server is
+down or WhatsApp is disconnected at the due time, the message is still sent once it is back, up to
+`schedule.grace_secs` (default 1 h) late; after that it is marked `missed`. A message that was being
+sent when the process died is marked `interrupted` and never sent twice. The dashboard's
+**/admin/scheduled** lists everything and can cancel waiting messages.
+
+### Unread state follows your phone
+
+Chats you read on the phone (or any linked device) become read here too, through three channels:
+read receipts your own account sends to its other devices (`read-self`/`played-self`, also when read
+receipts are off in privacy settings), app-state "mark as read / unread" from the chat list, and your
+own replies from any device. Reads that arrive before their message (common right after a reconnect:
+receipts are delivered immediately while queued messages are decrypted in batches) are remembered and
+applied when the message is stored. **/admin/unread** (or `whatsapp-mcp unread`) lists unread chats
+and when the phone last reported a read; it can re-sync the app-state read marks from WhatsApp and
+mark a stale chat read locally (no receipt is sent). Every receipt is logged under the `receipts`
+log target.
 
 ## Security model
 
@@ -250,6 +275,8 @@ sandboxing CSP, and never render active content (HTML/SVG) on the server's origi
 - **Status**: `whatsapp-mcp status [--account work]`, `whatsapp-mcp groups list --account work`,
   `whatsapp-mcp exclude list --account work`, `whatsapp-mcp allowlist list --account work`
   (`--account` is only needed with several accounts).
+  `whatsapp-mcp unread [--account work]` lists unread chats with read-sync diagnostics (`--json` for
+  scripts).
 - **One instance only**: the data directory is locked. Two clients on one WhatsApp session would keep
   kicking each other off.
 
@@ -279,6 +306,7 @@ RUST_LOG=debug,whatsapp_rust=info cargo run -- serve
 Code map: `accounts.rs` (account registry, grants, storage layout and migration, runtimes),
 `app.rs` (server state; `accounts_for_client` is the single authorization point for account data),
 `wa/` (WhatsApp manager, event → storage), `db.rs` (SQLCipher + FTS5), `mcp.rs` (tools),
+`readsync.rs` (read state from the owner's other devices), `schedule.rs` (scheduled messages),
 `oauth.rs`, `admin.rs`, `policy.rs` (send policy, two-step sends, approvals, rate limits, audit,
 SSRF-safe fetch), `access.rs` (group levels, exclusions), `untrusted.rs` + `redact.rs` (untrusted
 wrapping, redaction), `crypto.rs`, `media.rs`, `backup.rs`, `control.rs` (loopback API for the CLI).

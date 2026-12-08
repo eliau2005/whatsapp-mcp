@@ -24,6 +24,7 @@ pub struct Config {
     pub media: MediaConfig,
     pub webhook: WebhookConfig,
     pub logging: LoggingConfig,
+    pub schedule: ScheduleConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +81,27 @@ pub struct WhatsAppConfig {
     pub reconnect_multiplier: f64,
     /// Skip the initial history sync after pairing (only new messages are stored).
     pub skip_history_sync: bool,
+    /// How long a read reported by the phone for a message not stored yet is
+    /// remembered (it is applied when the message arrives).
+    pub read_marker_ttl_days: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScheduleConfig {
+    /// IANA time zone for times given without an offset ("2025-03-01 09:00",
+    /// "tomorrow 08:30") and for displaying scheduled times.
+    pub timezone: String,
+    /// A scheduled message that could not go out on time (server down,
+    /// WhatsApp disconnected) is still sent up to this long after its due time;
+    /// later it is marked `missed` instead.
+    pub grace_secs: u64,
+    /// How often the scheduler checks for due messages.
+    pub poll_secs: u64,
+    /// How far ahead messages may be scheduled.
+    pub max_days_ahead: u64,
+    /// Maximum number of messages waiting to be sent, per account.
+    pub max_pending: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,7 +231,28 @@ impl Default for WhatsAppConfig {
             reconnect_max_secs: 300.0,
             reconnect_multiplier: 2.0,
             skip_history_sync: false,
+            read_marker_ttl_days: 30,
         }
+    }
+}
+
+impl Default for ScheduleConfig {
+    fn default() -> Self {
+        Self {
+            timezone: "Asia/Jerusalem".into(),
+            grace_secs: 3600,
+            poll_secs: 15,
+            max_days_ahead: 365,
+            max_pending: 200,
+        }
+    }
+}
+
+impl ScheduleConfig {
+    pub fn tz(&self) -> Result<chrono_tz::Tz> {
+        self.timezone
+            .parse::<chrono_tz::Tz>()
+            .map_err(|_| anyhow::anyhow!("schedule.timezone '{}' is not an IANA time zone (e.g. Asia/Jerusalem)", self.timezone))
     }
 }
 
@@ -374,6 +417,10 @@ impl Config {
         if self.media.download_concurrency == 0 {
             bail!("media.download_concurrency must be greater than zero");
         }
+        self.schedule.tz()?;
+        if self.schedule.poll_secs == 0 || self.schedule.max_days_ahead == 0 {
+            bail!("schedule.poll_secs and schedule.max_days_ahead must be greater than zero");
+        }
         Ok(())
     }
 
@@ -501,6 +548,8 @@ mod tests {
         assert_eq!(c.server.public_url, "https://wa.example.com");
         assert_eq!(c.policy.groups_enabled, None);
         assert!(c.policy.redact_ids && c.policy.redact_phone_numbers && c.policy.require_send_confirmation);
+        assert_eq!(c.schedule.timezone, "Asia/Jerusalem");
+        assert_eq!(c.whatsapp.read_marker_ttl_days, 30);
         c.validate_for_serve().unwrap();
     }
 
@@ -511,6 +560,15 @@ mod tests {
             .extract()
             .unwrap();
         assert_eq!(c.policy.groups_enabled, Some(true));
+    }
+
+    #[test]
+    fn schedule_timezone_is_validated() {
+        let mut c = Config::default();
+        c.server.public_url = "https://wa.example.com".into();
+        c.validate_for_serve().unwrap();
+        c.schedule.timezone = "Mars/Olympus".into();
+        assert!(c.validate_for_serve().is_err());
     }
 
     #[test]

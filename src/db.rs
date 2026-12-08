@@ -224,6 +224,42 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX staged_sends_status ON staged_sends(status, expires_at);
     ALTER TABLE chats ADD COLUMN participant_count INTEGER;
     "#,
+    r#"
+    -- read sync and scheduled messages
+    -- Reads reported by the owner's other devices (receipts, app state).
+    -- `applied_at` is NULL while the message is not stored yet; `chat_jid` is
+    -- '' when the receipt named no usable chat.
+    CREATE TABLE read_markers (
+        msg_id TEXT NOT NULL,
+        chat_jid TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        applied_at INTEGER,
+        PRIMARY KEY (msg_id, chat_jid)
+    );
+    CREATE INDEX read_markers_created ON read_markers(created_at);
+    -- Per chat: incoming messages up to `read_until` are read.
+    CREATE TABLE chat_read_state (
+        chat_jid TEXT PRIMARY KEY,
+        read_until INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE scheduled_messages (
+        id TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        target_jid TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        due_at INTEGER NOT NULL,
+        timezone TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        result TEXT,
+        message_id TEXT
+    );
+    CREATE INDEX scheduled_messages_due ON scheduled_messages(status, due_at);
+    "#,
 ];
 
 /// Schema of the server registry database (`server.db`): accounts, OAuth,
@@ -623,6 +659,12 @@ pub fn insert_message(conn: &Connection, m: &NewMessage) -> Result<Option<i64>> 
             "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND from_me = 0 AND is_read = 0 AND ts <= ?2",
             params![m.chat_jid, m.ts],
         )?;
+        crate::readsync::raise_watermark(conn, &m.chat_jid, m.ts - 1)?;
+    }
+    // A read reported before the message arrived (receipt overtaking an
+    // offline-drain batch, chat read on the phone before history arrived).
+    if !m.from_me && !m.is_read && crate::readsync::read_on_arrival(conn, &m.chat_jid, &m.id, m.ts)? {
+        conn.execute("UPDATE messages SET is_read = 1 WHERE rowid = ?1", params![rowid])?;
     }
     conn.execute(
         "INSERT INTO chats (jid, is_group, last_message_at, last_message_preview, unread_count, updated_at)
@@ -1331,33 +1373,6 @@ pub fn mark_read(conn: &Connection, chat_jid: &str, ids: &[String]) -> Result<()
     recompute_unread(conn, chat_jid)
 }
 
-/// Mark messages read by id when the chat is unknown (a receipt may name the
-/// chat in either LID or phone-number form, or only the message ids).
-pub fn mark_ids_read_anywhere(conn: &Connection, chat_hint: &str, ids: &[String]) -> Result<usize> {
-    let chat = canonical_jid(conn, chat_hint)?;
-    let mut changed = 0;
-    let mut chats = std::collections::BTreeSet::new();
-    for id in ids {
-        let mut stmt = conn.prepare(
-            "SELECT chat_jid FROM messages WHERE id = ?1 AND from_me = 0 AND (chat_jid = ?2 OR wire_chat_jid = ?3)",
-        )?;
-        let found = stmt
-            .query_map(params![id, chat, chat_hint], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for c in found {
-            changed += conn.execute(
-                "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND id = ?2 AND is_read = 0",
-                params![c, id],
-            )?;
-            chats.insert(c);
-        }
-    }
-    for c in chats {
-        recompute_unread(conn, &c)?;
-    }
-    Ok(changed)
-}
-
 /// Apply an unread count reported by WhatsApp (history sync / "mark as
 /// unread"): the latest `n` incoming messages after the owner's last reply
 /// become unread, everything older read.
@@ -1439,25 +1454,6 @@ pub fn mark_chat_unread_local(conn: &Connection, chat_jid: &str) -> Result<()> {
         apply_unread_count(conn, chat_jid, 1)?;
     }
     Ok(())
-}
-
-/// App-state `markChatAsRead`: incoming messages up to `until_ts` (all when
-/// absent) plus any explicitly listed message ids become read.
-pub fn mark_chat_read_until(conn: &Connection, chat_jid: &str, until_ts: Option<i64>, ids: &[String]) -> Result<usize> {
-    let chat_jid = &canonical_jid(conn, chat_jid)?;
-    let mut changed = conn.execute(
-        "UPDATE messages SET is_read = 1
-         WHERE chat_jid = ?1 AND from_me = 0 AND is_read = 0 AND (?2 IS NULL OR ts <= ?2)",
-        params![chat_jid, until_ts],
-    )?;
-    for id in ids {
-        changed += conn.execute(
-            "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND id = ?2 AND is_read = 0",
-            params![chat_jid, id],
-        )?;
-    }
-    recompute_unread(conn, chat_jid)?;
-    Ok(changed)
 }
 
 pub fn set_media_result(
@@ -2082,8 +2078,10 @@ mod tests {
             assert_eq!(get_chat(c, C)?.unwrap().unread_count, 3);
             assert_eq!(list_chats(c, None, true, false, true, 10, 0)?.len(), 1);
 
-            // Read on the phone: read-self receipt for two of them.
-            assert_eq!(mark_ids_read_anywhere(c, C, &["I1".into(), "I2".into()])?, 2);
+            // Read on the phone: read-self receipt for one of them (the
+            // older one counts as read too: the chat was open).
+            let rr = crate::readsync::ReadReceipt { chat: Some(C.into()), ids: vec!["I2".into()], certain: true, kind: "ReadSelf".into(), offline: false };
+            assert_eq!(crate::readsync::apply_read_receipt(c, &rr)?.marked_read, 2);
             assert_eq!(get_chat(c, C)?.unwrap().unread_count, 1);
 
             // A reply from any device clears everything before it.
@@ -2100,14 +2098,22 @@ mod tests {
 
             // markChatAsRead up to a timestamp leaves later messages unread.
             insert_message(c, &msg(C, "I5", "later", 20, false))?;
-            assert_eq!(mark_chat_read_until(c, C, Some(14), &[])?, 1);
+            let chat_read = |until: Option<i64>, ids: &[&str]| crate::readsync::ChatRead {
+                chat: C.into(),
+                read: Some(true),
+                until,
+                ids: ids.iter().map(|s| s.to_string()).collect(),
+                action_ts: None,
+                from_full_sync: false,
+            };
+            assert_eq!(crate::readsync::apply_chat_read(c, &chat_read(Some(14), &[]))?.marked_read, 1);
             assert_eq!(get_chat(c, C)?.unwrap().unread_count, 1, "I5 is after the range");
-            assert_eq!(mark_chat_read_until(c, C, Some(0), &["I5".into()])?, 1);
+            assert_eq!(crate::readsync::apply_chat_read(c, &chat_read(Some(1), &["I5"]))?.marked_read, 1);
             assert_eq!(get_chat(c, C)?.unwrap().unread_count, 0);
             insert_message(c, &msg(C, "I6", "again", 21, false))?;
 
             // App-state sync: chat read elsewhere, then marked unread elsewhere.
-            mark_chat_read_until(c, C, None, &[])?;
+            crate::readsync::apply_chat_read(c, &chat_read(None, &[]))?;
             assert_eq!(get_chat(c, C)?.unwrap().unread_count, 0);
             mark_chat_unread_local(c, C)?;
             assert_eq!(get_chat(c, C)?.unwrap().unread_count, 1);

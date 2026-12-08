@@ -45,6 +45,9 @@ reconnect_max_secs = 300.0
 reconnect_multiplier = 2.0
 # Do not import chat history when linking (only new messages are stored).
 skip_history_sync = false
+# A read reported by the phone for a message not stored yet (e.g. a receipt that
+# overtakes its message after a reconnect) is remembered this long.
+read_marker_ttl_days = 30
 
 [limits]
 send_per_minute = 10
@@ -93,6 +96,17 @@ max_inline_image_bytes = 3500000   # larger images are returned as links
 # url = "https://hooks.slack.com/services/..."
 # secret_file = "./secrets/webhook_secret"   # HMAC-SHA256 -> X-WAMCP-Signature
 disconnect_grace_secs = 60
+
+[schedule]
+# Time zone for scheduled times given without an offset ("2025-03-01 09:00",
+# "tomorrow 08:30") and for displaying them. IANA name.
+timezone = "Asia/Jerusalem"
+# If the server was down / WhatsApp disconnected at the due time, still send up
+# to this many seconds late; later the message is marked "missed".
+grace_secs = 3600
+poll_secs = 15                     # how often due messages are checked
+max_days_ahead = 365
+max_pending = 200                  # scheduled messages waiting, per account
 
 [logging]
 level = "info,whatsapp_rust=warn,wacore=warn"
