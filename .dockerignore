@@ -5,3 +5,4 @@ backups/
 .git/
 *.wamcp
 config.toml
+dist/

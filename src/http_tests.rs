@@ -294,7 +294,10 @@ async fn oauth_flow_mcp_tools_and_policies() {
     let (_, _, tools) = mcp(&h.router, &access, Some(&session), json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
     let mut names: Vec<String> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
     names.sort();
-    assert_eq!(names, ["download_media", "list_chats", "mark_read", "read_chat", "search_contacts", "search_messages", "send_file", "send_message"]);
+    // mark_read is not offered unless policy.allow_mark_read is enabled.
+    assert_eq!(names, ["download_media", "list_chats", "read_chat", "search_contacts", "search_messages", "send_file", "send_message"]);
+    let (err, text) = call_tool(&h.router, &access, &session, "mark_read", json!({"chat": "+15550001111"})).await;
+    assert!(err || text.contains("not found") || text.contains("disabled") || text.contains("Unknown"), "{text}");
 
     // Seed a direct chat with a hostile message, and a group chat.
     h.app.db.call(|c| {

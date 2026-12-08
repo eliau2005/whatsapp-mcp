@@ -60,6 +60,9 @@ allow_private_url_fetch = false
 # Initial state of Claude's access to group chats. Switch at runtime in /admin
 # or with `whatsapp-mcp groups on|off` (the runtime choice wins once made).
 groups_enabled = true
+# Let Claude send read receipts (blue ticks) with the mark_read tool.
+# Off by default: reading chats through Claude never marks them as read.
+allow_mark_read = false
 
 [media]
 max_download_bytes = 104857600     # media larger than this is not auto-downloaded

@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1
+# Cross-compile the server for linux/arm64 on an x86_64 machine (no emulation):
+#   docker build -f Dockerfile.cross --output type=local,dest=dist/arm64 .
+# Produces dist/arm64/whatsapp-mcp (glibc >= 2.36, e.g. Debian 12 / Ubuntu 22.04+).
+FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
+ && rm -rf /var/lib/apt/lists/* \
+ && rustup target add aarch64-unknown-linux-gnu
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+    CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
+    AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY config.example.toml ./
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked --target aarch64-unknown-linux-gnu \
+ && mkdir -p /out && cp target/aarch64-unknown-linux-gnu/release/whatsapp-mcp /out/
+
+FROM scratch
+COPY --from=build /out/whatsapp-mcp /whatsapp-mcp

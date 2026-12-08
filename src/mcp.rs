@@ -225,10 +225,12 @@ pub struct MarkReadParams {
 
 impl WhatsAppMcp {
     pub fn new(app: SharedApp) -> Self {
-        Self {
-            app,
-            tool_router: Self::tool_router(),
+        let mut tool_router = Self::tool_router();
+        if !app.cfg.policy.allow_mark_read {
+            // Not even advertised: Claude never sends read receipts.
+            tool_router.remove_route("mark_read");
         }
+        Self { app, tool_router }
     }
 
     async fn groups_on(&self) -> bool {
@@ -701,6 +703,9 @@ impl WhatsAppMcp {
         Parameters(p): Parameters<MarkReadParams>,
         Extension(parts): Extension<axum::http::request::Parts>,
     ) -> ToolResult {
+        if !self.app.cfg.policy.allow_mark_read {
+            return fail("marking messages as read is disabled by the owner");
+        }
         let chat = match self.resolve_chat(&p.chat).await {
             Ok(c) => c,
             Err(e) => return fail(e),
@@ -721,18 +726,18 @@ impl WhatsAppMcp {
                 None => db::unread_incoming(c, &c2, 500),
             })
             .await?;
-        let items: Vec<(String, Option<String>)> = rows
+        let items: Vec<(String, String, Option<String>)> = rows
             .iter()
             .filter(|m| !m.from_me)
-            .map(|m| (m.id.clone(), m.sender_jid.clone()))
+            .map(|m| (m.receipt_chat().to_string(), m.id.clone(), m.receipt_sender().map(str::to_string)))
             .collect();
         if items.is_empty() {
             return ok("Nothing to mark as read.".into());
         }
-        if let Err(e) = self.app.wa.mark_read(&chat, items.clone()).await {
+        let ids: Vec<String> = items.iter().map(|(_, id, _)| id.clone()).collect();
+        if let Err(e) = self.app.wa.mark_read(items).await {
             return fail(format!("could not send read receipts: {e}"));
         }
-        let ids: Vec<String> = items.iter().map(|(id, _)| id.clone()).collect();
         let n = ids.len();
         let c2 = chat.clone();
         let who = actor(&parts);
@@ -799,6 +804,8 @@ mod tests {
             is_read: false,
             edited: false,
             deleted: false,
+            wire_chat_jid: None,
+            wire_sender_jid: None,
             snippet: None,
         };
         let mut out = String::new();

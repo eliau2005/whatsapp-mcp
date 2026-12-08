@@ -167,6 +167,20 @@ const MIGRATIONS: &[&str] = &[
         v TEXT NOT NULL
     );
     "#,
+    // v2: one chat per person. WhatsApp addresses people by phone number
+    // (`@s.whatsapp.net`) or by LID (`@lid`); `lid_map` lets every write and
+    // query use the phone-number form, while `wire_*` keep the address the
+    // message actually used (receipts and quotes must go back to it).
+    r#"
+    CREATE TABLE lid_map (
+        lid TEXT PRIMARY KEY,
+        pn TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX lid_map_pn ON lid_map(pn);
+    ALTER TABLE messages ADD COLUMN wire_chat_jid TEXT;
+    ALTER TABLE messages ADD COLUMN wire_sender_jid TEXT;
+    "#,
 ];
 
 pub fn now() -> i64 {
@@ -323,12 +337,27 @@ pub struct MessageRow {
     pub is_read: bool,
     pub edited: bool,
     pub deleted: bool,
+    /// Address the message used on the wire, when it differs from `chat_jid`.
+    pub wire_chat_jid: Option<String>,
+    /// Sender address used on the wire, when it differs from `sender_jid`.
+    pub wire_sender_jid: Option<String>,
     pub snippet: Option<String>,
+}
+
+impl MessageRow {
+    /// Where read receipts for this message must be sent.
+    pub fn receipt_chat(&self) -> &str {
+        self.wire_chat_jid.as_deref().unwrap_or(&self.chat_jid)
+    }
+
+    pub fn receipt_sender(&self) -> Option<&str> {
+        self.wire_sender_jid.as_deref().or(self.sender_jid.as_deref())
+    }
 }
 
 const MESSAGE_COLS: &str = "m.rowid, m.chat_jid, m.id, m.sender_jid, m.sender_name, m.from_me, m.ts, \
     m.kind, m.text, m.quoted_id, m.media_mime, m.media_file_name, m.media_size, m.media_status, \
-    m.media_path, m.media_error, m.is_read, m.edited, m.deleted";
+    m.media_path, m.media_error, m.is_read, m.edited, m.deleted, m.wire_chat_jid, m.wire_sender_jid";
 
 fn message_from_row(r: &Row<'_>) -> rusqlite::Result<MessageRow> {
     Ok(MessageRow {
@@ -351,6 +380,8 @@ fn message_from_row(r: &Row<'_>) -> rusqlite::Result<MessageRow> {
         is_read: r.get(16)?,
         edited: r.get(17)?,
         deleted: r.get(18)?,
+        wire_chat_jid: r.get(19)?,
+        wire_sender_jid: r.get(20)?,
         snippet: None,
     })
 }
@@ -381,10 +412,24 @@ pub struct ContactRow {
 /// Insert a message (idempotent on `(chat_jid, id)`) and update the chat summary.
 /// Returns the new rowid, or `None` if the message was already stored.
 pub fn insert_message(conn: &Connection, m: &NewMessage) -> Result<Option<i64>> {
+    // Store under the canonical (phone-number) identity; remember the wire form.
+    let chat_jid = canonical_jid(conn, &m.chat_jid)?;
+    let wire_chat = (chat_jid != m.chat_jid).then(|| m.chat_jid.clone());
+    let sender_jid = m.sender_jid.as_deref().map(|s| canonical_jid(conn, s)).transpose()?;
+    let wire_sender = match (&m.sender_jid, &sender_jid) {
+        (Some(orig), Some(canon)) if orig != canon => Some(orig.clone()),
+        _ => None,
+    };
+    let m = &NewMessage {
+        chat_jid,
+        sender_jid,
+        ..m.clone()
+    };
     let inserted = conn.execute(
         "INSERT INTO messages (chat_jid, id, sender_jid, sender_name, from_me, ts, kind, text, quoted_id,
-            media_mime, media_file_name, media_size, media_status, raw, is_read, source)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            media_mime, media_file_name, media_size, media_status, raw, is_read, source,
+            wire_chat_jid, wire_sender_jid)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(chat_jid, id) DO NOTHING",
         params![
             m.chat_jid,
@@ -403,6 +448,8 @@ pub fn insert_message(conn: &Connection, m: &NewMessage) -> Result<Option<i64>> 
             m.raw,
             m.is_read,
             m.source,
+            wire_chat,
+            wire_sender,
         ],
     )? > 0;
     if !inserted {
@@ -450,6 +497,7 @@ fn preview_of(m: &NewMessage) -> String {
 }
 
 pub fn apply_edit(conn: &Connection, chat_jid: &str, id: &str, new_text: &str) -> Result<()> {
+    let chat_jid = &canonical_jid(conn, chat_jid)?;
     conn.execute(
         "UPDATE messages SET text = ?3, edited = 1 WHERE chat_jid = ?1 AND id = ?2",
         params![chat_jid, id, new_text],
@@ -458,6 +506,7 @@ pub fn apply_edit(conn: &Connection, chat_jid: &str, id: &str, new_text: &str) -
 }
 
 pub fn apply_revoke(conn: &Connection, chat_jid: &str, id: &str) -> Result<()> {
+    let chat_jid = &canonical_jid(conn, chat_jid)?;
     conn.execute(
         "UPDATE messages SET deleted = 1, text = NULL WHERE chat_jid = ?1 AND id = ?2",
         params![chat_jid, id],
@@ -466,6 +515,7 @@ pub fn apply_revoke(conn: &Connection, chat_jid: &str, id: &str) -> Result<()> {
 }
 
 pub fn upsert_chat_name(conn: &Connection, jid: &str, name: &str) -> Result<()> {
+    let jid = &canonical_jid(conn, jid)?;
     conn.execute(
         "INSERT INTO chats (jid, name, is_group, updated_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(jid) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at",
@@ -481,25 +531,139 @@ pub fn set_chat_meta(
     archived: Option<bool>,
     last_ts: Option<i64>,
 ) -> Result<()> {
+    let jid = &canonical_jid(conn, jid)?;
     conn.execute(
         "INSERT INTO chats (jid, is_group, unread_count, archived, last_message_at, updated_at)
          VALUES (?1, ?2, COALESCE(?3, 0), COALESCE(?4, 0), ?5, ?6)
          ON CONFLICT(jid) DO UPDATE SET
             unread_count = COALESCE(?3, chats.unread_count),
             archived = COALESCE(?4, chats.archived),
-            last_message_at = MAX(COALESCE(chats.last_message_at, 0), COALESCE(?5, 0)),
+            last_message_at = NULLIF(MAX(COALESCE(chats.last_message_at, 0), COALESCE(?5, 0)), 0),
             updated_at = ?6",
         params![jid, jid.ends_with("@g.us"), unread, archived, last_ts, now()],
     )?;
     Ok(())
 }
 
-pub fn set_chat_pn(conn: &Connection, jid: &str, pn_jid: &str) -> Result<()> {
-    conn.execute(
-        "UPDATE chats SET pn_jid = ?2 WHERE jid = ?1 AND (pn_jid IS NULL OR pn_jid != ?2)",
-        params![jid, pn_jid],
+// ---------------------------------------------------------------------------
+// LID <-> phone-number identity
+// ---------------------------------------------------------------------------
+
+/// The phone-number JID for a LID JID whose mapping is known; otherwise `jid`.
+pub fn canonical_jid(conn: &Connection, jid: &str) -> Result<String> {
+    if let Some(lid) = jid.strip_suffix("@lid") {
+        let pn: Option<String> = conn
+            .query_row("SELECT pn FROM lid_map WHERE lid = ?1", params![lid], |r| r.get(0))
+            .optional()?;
+        if let Some(pn) = pn {
+            return Ok(format!("{pn}@s.whatsapp.net"));
+        }
+    }
+    Ok(jid.to_string())
+}
+
+fn digits_only(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Record that `lid_user` (LID user part) is `pn_user` (phone digits) and merge
+/// everything stored under the LID into the phone-number identity: the chat
+/// and its messages, the sender of messages in groups, the contact and any
+/// allowlist entry. Idempotent. Returns how many messages changed identity.
+pub fn record_lid_mapping(conn: &Connection, lid_user: &str, pn_user: &str) -> Result<usize> {
+    if !digits_only(lid_user) || !digits_only(pn_user) {
+        return Ok(0);
+    }
+    let current: Option<String> = conn
+        .query_row("SELECT pn FROM lid_map WHERE lid = ?1", params![lid_user], |r| r.get(0))
+        .optional()?;
+    if current.as_deref() != Some(pn_user) {
+        conn.execute(
+            "INSERT INTO lid_map (lid, pn, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(lid) DO UPDATE SET pn = excluded.pn, updated_at = excluded.updated_at",
+            params![lid_user, pn_user, now()],
+        )?;
+    }
+    let lid = format!("{lid_user}@lid");
+    let pn = format!("{pn_user}@s.whatsapp.net");
+
+    // Messages of the LID chat move to the phone-number chat. A message already
+    // stored under both identities keeps its phone-number copy.
+    let mut moved = conn.execute(
+        "UPDATE OR IGNORE messages SET chat_jid = ?2, wire_chat_jid = COALESCE(wire_chat_jid, chat_jid)
+         WHERE chat_jid = ?1",
+        params![lid, pn],
     )?;
-    Ok(())
+    conn.execute("DELETE FROM messages WHERE chat_jid = ?1", params![lid])?;
+    moved += conn.execute(
+        "UPDATE messages SET sender_jid = ?2, wire_sender_jid = COALESCE(wire_sender_jid, sender_jid)
+         WHERE sender_jid = ?1",
+        params![lid, pn],
+    )?;
+
+    // Chat summary.
+    let lid_chat_exists: bool =
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM chats WHERE jid = ?1)", params![lid], |r| r.get(0))?;
+    if lid_chat_exists {
+        conn.execute(
+            "INSERT INTO chats (jid, name, is_group, pn_jid, last_message_at, last_message_preview, unread_count, archived, updated_at)
+             SELECT ?2, name, 0, NULL, last_message_at, last_message_preview, unread_count, archived, ?3
+             FROM chats WHERE jid = ?1
+             ON CONFLICT(jid) DO UPDATE SET
+                name = COALESCE(chats.name, excluded.name),
+                last_message_preview = CASE WHEN COALESCE(excluded.last_message_at, 0) > COALESCE(chats.last_message_at, 0)
+                    THEN excluded.last_message_preview ELSE chats.last_message_preview END,
+                last_message_at = NULLIF(MAX(COALESCE(chats.last_message_at, 0), COALESCE(excluded.last_message_at, 0)), 0),
+                unread_count = chats.unread_count + excluded.unread_count,
+                archived = MIN(chats.archived, excluded.archived),
+                updated_at = excluded.updated_at",
+            params![lid, pn, now()],
+        )?;
+        conn.execute("DELETE FROM chats WHERE jid = ?1", params![lid])?;
+    }
+    conn.execute("UPDATE chats SET pn_jid = ?2 WHERE pn_jid = ?1", params![lid, pn])?;
+
+    // Contact: one row per person, keyed by the phone number.
+    conn.execute(
+        "INSERT INTO contacts (jid, phone, lid, push_name, full_name, first_name, business_name, updated_at)
+         SELECT ?2, ?3, ?4, push_name, full_name, first_name, business_name, ?5 FROM contacts WHERE jid = ?1
+         ON CONFLICT(jid) DO UPDATE SET
+            phone = excluded.phone,
+            lid = excluded.lid,
+            push_name = COALESCE(contacts.push_name, excluded.push_name),
+            full_name = COALESCE(contacts.full_name, excluded.full_name),
+            first_name = COALESCE(contacts.first_name, excluded.first_name),
+            business_name = COALESCE(contacts.business_name, excluded.business_name),
+            updated_at = excluded.updated_at",
+        params![lid, pn, pn_user, lid_user, now()],
+    )?;
+    conn.execute("DELETE FROM contacts WHERE jid = ?1", params![lid])?;
+    conn.execute(
+        "INSERT INTO contacts (jid, phone, lid, updated_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(jid) DO UPDATE SET phone = excluded.phone, lid = excluded.lid",
+        params![pn, pn_user, lid_user, now()],
+    )?;
+
+    // Allowlist entries follow the person.
+    conn.execute("UPDATE OR IGNORE allowlist SET jid = ?2 WHERE jid = ?1", params![lid, pn])?;
+    conn.execute("DELETE FROM allowlist WHERE jid = ?1", params![lid])?;
+    Ok(moved)
+}
+
+/// LID JIDs still stored without a known phone number.
+pub fn unmapped_lids(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT j FROM (
+            SELECT jid AS j FROM chats WHERE jid LIKE '%@lid'
+            UNION SELECT chat_jid FROM messages WHERE chat_jid LIKE '%@lid'
+            UNION SELECT sender_jid FROM messages WHERE sender_jid LIKE '%@lid'
+            UNION SELECT jid FROM contacts WHERE jid LIKE '%@lid'
+         ) WHERE substr(j, 1, length(j) - 4) NOT IN (SELECT lid FROM lid_map)",
+    )?;
+    let rows = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -514,6 +678,14 @@ pub struct ContactUpdate {
 }
 
 pub fn upsert_contact(conn: &Connection, c: &ContactUpdate) -> Result<()> {
+    let canonical = canonical_jid(conn, &c.jid)?;
+    let mut c = c.clone();
+    if canonical != c.jid {
+        c.lid = c.jid.strip_suffix("@lid").map(str::to_string);
+        c.phone = canonical.strip_suffix("@s.whatsapp.net").map(str::to_string);
+        c.jid = canonical;
+    }
+    let c = &c;
     conn.execute(
         "INSERT INTO contacts (jid, phone, lid, push_name, full_name, first_name, business_name, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -552,11 +724,13 @@ fn contact_from_row(r: &Row<'_>) -> rusqlite::Result<ContactRow> {
 }
 
 pub fn get_contact(conn: &Connection, jid: &str) -> Result<Option<ContactRow>> {
+    let jid = canonical_jid(conn, jid)?;
+    let lid_user = jid.strip_suffix("@lid").unwrap_or("\u{0}").to_string();
     Ok(conn
         .query_row(
             "SELECT jid, phone, lid, push_name, full_name, first_name, business_name FROM contacts
-             WHERE jid = ?1 OR lid = ?1 ORDER BY (jid = ?1) DESC LIMIT 1",
-            params![jid],
+             WHERE jid = ?1 OR lid = ?2 ORDER BY (jid = ?1) DESC LIMIT 1",
+            params![jid, lid_user],
             contact_from_row,
         )
         .optional()?)
@@ -640,6 +814,7 @@ pub fn list_chats(
 }
 
 pub fn get_chat(conn: &Connection, jid: &str) -> Result<Option<ChatRow>> {
+    let jid = &canonical_jid(conn, jid)?;
     Ok(conn
         .query_row(
             "SELECT c.jid,
@@ -722,7 +897,7 @@ pub fn search_messages(conn: &Connection, p: &SearchParams<'_>) -> Result<Vec<Me
             params![p.fts_query, p.chat_jid, p.from_ts, p.to_ts, p.limit, p.include_groups],
             |r| {
                 let mut m = message_from_row(r)?;
-                m.snippet = r.get(19)?;
+                m.snippet = r.get(21)?;
                 Ok(m)
             },
         )?
@@ -802,6 +977,7 @@ pub fn mark_read(conn: &Connection, chat_jid: &str, ids: &[String]) -> Result<()
 }
 
 pub fn mark_chat_read_local(conn: &Connection, chat_jid: &str) -> Result<()> {
+    let chat_jid = &canonical_jid(conn, chat_jid)?;
     conn.execute(
         "UPDATE messages SET is_read = 1 WHERE chat_jid = ?1 AND from_me = 0",
         params![chat_jid],
@@ -1215,6 +1391,72 @@ mod tests {
             let hits = search_messages(c, &p)?;
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].chat_jid, "1@s.whatsapp.net");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn lid_and_phone_number_are_one_chat() {
+        const LID: &str = "123456789012345@lid";
+        const PN: &str = "972500000001@s.whatsapp.net";
+        let (_d, db) = temp_db();
+        db.with(|c| {
+            // Before the mapping is known the person is split across two chats.
+            insert_message(c, &msg(LID, "L1", "hello via lid", 10, false))?;
+            insert_message(c, &msg(LID, "DUP", "same message twice", 15, false))?;
+            insert_message(c, &msg(PN, "P1", "hello via phone", 20, false))?;
+            insert_message(c, &msg(PN, "DUP", "same message twice", 15, false))?;
+            upsert_contact(c, &ContactUpdate { jid: LID.into(), lid: Some("123456789012345".into()), push_name: Some("Dana".into()), ..Default::default() })?;
+            upsert_chat_name(c, LID, "Dana L")?;
+            // A group message whose sender is addressed by LID.
+            insert_message(c, &NewMessage { sender_jid: Some(LID.into()), ..msg("120363000000000009@g.us", "G1", "group hi", 30, false) })?;
+            assert_eq!(list_chats(c, None, false, false, true, 10, 0)?.len(), 3);
+            assert_eq!(unmapped_lids(c)?, vec![LID.to_string()]);
+
+            let moved = record_lid_mapping(c, "123456789012345", "972500000001")?;
+            assert!(moved >= 2);
+            assert!(unmapped_lids(c)?.is_empty());
+
+            // One chat, all messages, duplicate collapsed, unread summed, name kept.
+            let chats = list_chats(c, None, false, false, true, 10, 0)?;
+            assert_eq!(chats.len(), 2, "{chats:?}");
+            let dm = get_chat(c, PN)?.unwrap();
+            assert_eq!(dm.jid, PN);
+            assert_eq!(dm.name.as_deref(), Some("Dana L"));
+            assert_eq!(dm.unread_count, 4);
+            let rows = read_chat(c, PN, None, None, 10)?;
+            let ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(ids, ["L1", "DUP", "P1"]);
+            // Moved messages remember their wire address (receipts go there).
+            assert_eq!(rows[0].receipt_chat(), LID);
+            assert_eq!(rows[2].receipt_chat(), PN);
+            // Looking up by LID finds the same chat; FTS still works after the move.
+            assert_eq!(get_chat(c, LID)?.unwrap().jid, PN);
+            let q = fts_query("lid", false).unwrap();
+            let hits = search_messages(c, &SearchParams { fts_query: &q, chat_jid: Some(PN), from_ts: None, to_ts: None, include_groups: true, limit: 5 })?;
+            assert_eq!(hits.len(), 1);
+            // Group sender canonicalised, wire sender kept.
+            let g = get_message(c, Some("120363000000000009@g.us"), "G1")?.unwrap();
+            assert_eq!(g.sender_jid.as_deref(), Some(PN));
+            assert_eq!(g.receipt_sender(), Some(LID));
+            // One contact with both identities.
+            let ct = get_contact(c, LID)?.unwrap();
+            assert_eq!(ct.jid, PN);
+            assert_eq!(ct.phone.as_deref(), Some("972500000001"));
+            assert_eq!(ct.lid.as_deref(), Some("123456789012345"));
+            assert_eq!(ct.push_name.as_deref(), Some("Dana"));
+            assert_eq!(search_contacts(c, "Dana", 10)?.len(), 1);
+
+            // New traffic addressed by LID lands in the phone-number chat.
+            insert_message(c, &msg(LID, "L2", "later via lid", 40, false))?;
+            apply_edit(c, LID, "L2", "edited via lid")?;
+            let last = get_message(c, Some(PN), "L2")?.unwrap();
+            assert_eq!(last.text.as_deref(), Some("edited via lid"));
+            assert_eq!(last.wire_chat_jid.as_deref(), Some(LID));
+            assert_eq!(list_chats(c, None, false, false, true, 10, 0)?.len(), 2);
+            // Idempotent.
+            assert_eq!(record_lid_mapping(c, "123456789012345", "972500000001")?, 0);
             Ok(())
         })
         .unwrap();

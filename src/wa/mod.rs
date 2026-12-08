@@ -128,6 +128,7 @@ struct Inner {
     disconnect_notified: AtomicBool,
     group_fetch: StdMutex<HashSet<String>>,
     media_inflight: StdMutex<HashSet<i64>>,
+    lid_backfill_running: AtomicBool,
 }
 
 /// Raw event handler: runs inline on the dispatch path, so we only enqueue
@@ -218,6 +219,7 @@ impl Wa {
             disconnect_notified: AtomicBool::new(false),
             group_fetch: StdMutex::new(HashSet::new()),
             media_inflight: StdMutex::new(HashSet::new()),
+            lid_backfill_running: AtomicBool::new(false),
         });
         tokio::spawn(inner.clone().event_loop(event_rx));
         tokio::spawn(inner.clone().media_worker(media_rx));
@@ -304,9 +306,14 @@ impl Wa {
     /// matched by their phone-number alias).
     pub async fn storage_chat_jid(&self, target: &str) -> String {
         let t = target.to_string();
-        match self.inner.db.call(move |c| db::get_chat(c, &t)).await {
-            Ok(Some(chat)) => chat.jid,
-            _ => target.to_string(),
+        match self
+            .inner
+            .db
+            .call(move |c| Ok(db::get_chat(c, &t)?.map(|ch| ch.jid).unwrap_or(db::canonical_jid(c, &t)?)))
+            .await
+        {
+            Ok(jid) => jid,
+            Err(_) => target.to_string(),
         }
     }
 
@@ -509,19 +516,19 @@ impl Wa {
         })
     }
 
-    /// Send read receipts. `items` are (message id, sender JID for groups).
-    pub async fn mark_read(&self, chat: &str, items: Vec<(String, Option<String>)>) -> Result<()> {
+    /// Send read receipts. Each item is (chat as addressed on the wire, message
+    /// id, sender as addressed on the wire); receipts must go to the address the
+    /// message actually used, which may be a LID even if it is stored under a phone number.
+    pub async fn mark_read(&self, items: Vec<(String, String, Option<String>)>) -> Result<()> {
         let client = self.connected_client()?;
-        let chat_jid: Jid = chat.parse().map_err(|e| anyhow!("invalid JID {chat}: {e:?}"))?;
-        let group = crate::ident::is_group(chat);
-        let mut by_sender: std::collections::BTreeMap<Option<String>, Vec<String>> = Default::default();
-        for (id, sender) in items {
-            by_sender
-                .entry(if group { sender } else { None })
-                .or_default()
-                .push(id);
+        let mut grouped: std::collections::BTreeMap<(String, Option<String>), Vec<String>> = Default::default();
+        for (chat, id, sender) in items {
+            let sender = if crate::ident::is_group(&chat) { sender } else { None };
+            grouped.entry((chat, sender)).or_default().push(id);
         }
-        for (sender, ids) in by_sender {
+        let mut chats = std::collections::BTreeSet::new();
+        for ((chat, sender), ids) in grouped {
+            let chat_jid: Jid = chat.parse().map_err(|e| anyhow!("invalid JID {chat}: {e:?}"))?;
             let sender_jid = match &sender {
                 Some(s) => Some(s.parse::<Jid>().map_err(|e| anyhow!("invalid sender JID {s}: {e:?}"))?),
                 None => None,
@@ -531,10 +538,14 @@ impl Wa {
                 .mark_as_read(&chat_jid, sender_jid.as_ref(), &refs)
                 .await
                 .map_err(|e| anyhow!("sending read receipts failed: {e}"))?;
+            chats.insert(chat);
         }
         // Sync the "read" state to the user's other devices (best effort).
-        if let Err(e) = client.chat_actions().mark_chat_as_read(&chat_jid, true, None).await {
-            tracing::debug!(error = %e, "mark_chat_as_read app-state sync failed");
+        for chat in chats {
+            let Ok(chat_jid) = chat.parse::<Jid>() else { continue };
+            if let Err(e) = client.chat_actions().mark_chat_as_read(&chat_jid, true, None).await {
+                tracing::debug!(error = %e, "mark_chat_as_read app-state sync failed");
+            }
         }
         Ok(())
     }
@@ -945,6 +956,7 @@ impl Inner {
                     );
                 }
                 self.enqueue_pending_media().await;
+                self.clone().spawn_lid_backfill();
             }
             Event::Disconnected(d) => {
                 let reason = format!("{:?}", d.reason);
@@ -1066,6 +1078,9 @@ impl Inner {
                 if let Some(pn) = a.pn_jid.as_deref() {
                     up.phone = pn.split('@').next().map(str::to_string);
                 }
+                if let (Some(lid), Some(pn)) = (up.lid.clone(), up.phone.clone()) {
+                    self.learn_mappings(vec![(lid, pn)]).await;
+                }
                 self.db.call(move |c| db::upsert_contact(c, &up)).await?;
             }
             Event::MarkChatAsReadUpdate(u) => {
@@ -1089,6 +1104,63 @@ impl Inner {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Record LID <-> phone mappings (user parts) and merge split chats.
+    async fn learn_mappings(&self, pairs: Vec<(String, String)>) {
+        for (lid, pn) in pairs {
+            let (l, p) = (lid.clone(), pn.clone());
+            match self.db.call(move |c| db::record_lid_mapping(c, &l, &p)).await {
+                Ok(n) if n > 0 => tracing::info!(moved = n, "merged a LID chat into its phone-number chat"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "failed to record LID mapping"),
+            }
+        }
+    }
+
+    /// For a LID we have no phone number for, ask the client's LID/PN store.
+    async fn resolve_lid(&self, lid_jid: &str) {
+        let j = lid_jid.to_string();
+        let known = self
+            .db
+            .call(move |c| Ok(db::canonical_jid(c, &j)? != j))
+            .await
+            .unwrap_or(true);
+        if known {
+            return;
+        }
+        let Some(client) = self.client() else { return };
+        let Ok(parsed) = lid_jid.parse::<Jid>() else { return };
+        if let Ok(Some(entry)) = client.get_lid_pn_entry(&parsed).await {
+            self.learn_mappings(vec![(entry.lid.to_string(), entry.phone_number.to_string())])
+                .await;
+        }
+    }
+
+    /// Merge every LID chat/sender/contact whose phone number the client knows.
+    fn spawn_lid_backfill(self: Arc<Self>) {
+        if self.lid_backfill_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        tokio::spawn(async move {
+            let unmapped = self.db.call(|c| db::unmapped_lids(c)).await.unwrap_or_default();
+            let total = unmapped.len();
+            let mut resolved = 0usize;
+            if let Some(client) = self.client() {
+                for jid in unmapped {
+                    let Ok(parsed) = jid.parse::<Jid>() else { continue };
+                    if let Ok(Some(entry)) = client.get_lid_pn_entry(&parsed).await {
+                        self.learn_mappings(vec![(entry.lid.to_string(), entry.phone_number.to_string())])
+                            .await;
+                        resolved += 1;
+                    }
+                }
+            }
+            if total > 0 {
+                tracing::info!(unmapped = total, resolved, "LID identity backfill finished");
+            }
+            self.lid_backfill_running.store(false, Ordering::SeqCst);
+        });
     }
 
     fn maybe_fetch_group_name(self: Arc<Self>, jid: String, force: bool) {
@@ -1145,24 +1217,28 @@ impl Inner {
         let push_name = info.push_name.to_string();
         let ts = info.timestamp.as_secs();
 
-        // Contact bookkeeping (LID <-> phone number, push names).
+        // Learn LID <-> phone-number identities first, so the message is stored
+        // in the person's single (phone-number) chat.
+        let mut pairs = Vec::new();
+        if let Some(alt) = &src.sender_alt {
+            pairs.extend(lid_pn_pair(&src.sender.to_non_ad_string(), &alt.to_non_ad_string()));
+        }
+        if let Some(alt) = &src.recipient_alt
+            && !src.is_group
+        {
+            pairs.extend(lid_pn_pair(&chat, &alt.to_non_ad_string()));
+        }
+        self.learn_mappings(pairs).await;
+        for jid in [&chat, &sender] {
+            if jid.ends_with("@lid") {
+                self.resolve_lid(jid).await;
+            }
+        }
+
+        // Contact bookkeeping (push names); stored under the canonical identity.
         if !src.is_from_me {
             let mut up = contact_base(&sender);
             up.push_name = Some(push_name.clone()).filter(|p| !p.is_empty());
-            if let Some(alt) = &src.sender_alt {
-                let alt = alt.to_non_ad_string();
-                if alt.ends_with("@s.whatsapp.net") && sender.ends_with("@lid") {
-                    up.phone = alt.split('@').next().map(str::to_string);
-                } else if alt.ends_with("@lid") && sender.ends_with("@s.whatsapp.net") {
-                    up.lid = alt.split('@').next().map(str::to_string);
-                }
-                if !src.is_group {
-                    let (c2, a2) = (chat.clone(), alt.clone());
-                    if a2.ends_with("@s.whatsapp.net") {
-                        self.db.call(move |c| db::set_chat_pn(c, &c2, &a2)).await?;
-                    }
-                }
-            }
             self.db.call(move |c| db::upsert_contact(c, &up)).await?;
         }
 
@@ -1245,6 +1321,12 @@ impl Inner {
             .db
             .call(move |c| {
                 let tx = c.transaction()?;
+                // Mappings first: everything below is stored under phone-number identities.
+                for (lid_jid, pn_jid) in &batch.lid_pn {
+                    if let (Some(lid), Some(pn)) = (lid_jid.strip_suffix("@lid"), pn_jid.strip_suffix("@s.whatsapp.net")) {
+                        db::record_lid_mapping(&tx, lid, pn)?;
+                    }
+                }
                 for (jid, name) in &batch.chat_names {
                     db::upsert_chat_name(&tx, jid, name)?;
                 }
@@ -1253,9 +1335,6 @@ impl Inner {
                 }
                 for c in &batch.contacts {
                     db::upsert_contact(&tx, c)?;
-                }
-                for (lid_jid, pn_jid) in &batch.lid_pn {
-                    db::set_chat_pn(&tx, lid_jid, pn_jid)?;
                 }
                 let mut pending = Vec::new();
                 for m in &batch.messages {
@@ -1275,6 +1354,14 @@ impl Inner {
         }
         Ok(())
     }
+}
+
+/// `(lid_user, phone_user)` if one JID is a LID and the other a phone number.
+fn lid_pn_pair(a: &str, b: &str) -> Option<(String, String)> {
+    let (lid, pn) = if a.ends_with("@lid") { (a, b) } else { (b, a) };
+    let lid = lid.strip_suffix("@lid")?;
+    let pn = pn.strip_suffix("@s.whatsapp.net")?;
+    Some((lid.to_string(), pn.to_string()))
 }
 
 fn contact_base(jid: &str) -> db::ContactUpdate {

@@ -292,8 +292,8 @@ impl Policy {
             .await?;
         let (m, raw) = row.ok_or_else(|| anyhow!("message {id} to reply to was not found in this chat"))?;
         Ok(QuoteRef {
+            sender_jid: m.receipt_sender().map(str::to_string),
             id: m.id,
-            sender_jid: m.sender_jid,
             raw,
         })
     }

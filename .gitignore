@@ -5,3 +5,4 @@
 *.wamcp
 config.toml
 .env
+/dist

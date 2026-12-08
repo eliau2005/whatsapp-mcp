@@ -111,6 +111,9 @@ pub struct PolicyConfig {
     /// from the admin dashboard or `whatsapp-mcp groups on|off` (that choice is
     /// persisted and overrides this value).
     pub groups_enabled: bool,
+    /// Expose the `mark_read` tool (sends read receipts / blue ticks). Off by
+    /// default: Claude reading a chat never marks it as read.
+    pub allow_mark_read: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +222,7 @@ impl Default for PolicyConfig {
             approval_ttl_secs: 24 * 3600,
             allow_private_url_fetch: false,
             groups_enabled: true,
+            allow_mark_read: false,
         }
     }
 }
