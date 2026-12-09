@@ -2115,3 +2115,43 @@ async fn exposed_tools_match_the_router() {
     assert_eq!(listed, crate::mcp::exposed_tools(&h.app.cfg));
     assert!(!listed.iter().any(|t| t == "send_message" || t == "send_file" || t == "mark_read"));
 }
+
+#[tokio::test]
+async fn healthz_reports_the_whatsapp_link_on_the_admin_listener_only() {
+    let h = harness_with(|c| c.server.admin_listen = Some("127.0.0.1:0".parse().unwrap())).await;
+    let admin = crate::web::admin_router(h.app.clone());
+    let (status, _, _) = send(&h.router, Request::get("/healthz").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "not on the public listener");
+
+    // Down: 503 with the error and the disconnect time; phone numbers redacted.
+    h.acct().wa.set_status_for_test(|s| {
+        s.state = crate::wa::ConnState::Disconnected;
+        s.phone = Some("972501234567".into());
+        s.last_connected_at = Some(1_700_000_000);
+        s.last_disconnected_at = Some(1_700_000_100);
+        s.last_error = Some("disconnected: peer 0501234567 went away".into());
+    });
+    let (status, headers, body) = send(&admin, Request::get("/healthz").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["whatsapp"], "disconnected");
+    assert_eq!(v["since"], 1_700_000_100);
+    assert_eq!(v["disconnected_at"], 1_700_000_100);
+    assert!(v["last_error"].as_str().unwrap().starts_with("disconnected:"));
+    assert!(!body.contains("0501234567") && !body.contains("972501234567"), "{body}");
+
+    // Up: 200 with the connection time.
+    h.acct().wa.set_status_for_test(|s| {
+        s.state = crate::wa::ConnState::Connected;
+        s.last_connected_at = Some(1_700_000_200);
+        s.last_error = None;
+    });
+    let (status, _, body) = send(&admin, Request::get("/healthz").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["whatsapp"], "connected");
+    assert_eq!(v["since"], 1_700_000_200);
+    assert!(v.get("last_error").is_none());
+    assert!(!body.contains("972501234567"));
+}

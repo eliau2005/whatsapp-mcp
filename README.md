@@ -342,6 +342,11 @@ sandboxing CSP, and never render active content (HTML/SVG) on the server's origi
   `logged_out`, …; no names or numbers, the endpoint is public) and repeats the first one as `whatsapp`.
   `GET /health?require_connected=1` returns `503` unless every account is connected. The Docker image
   health check runs `whatsapp-mcp healthcheck`.
+- **Link monitor** (`server.admin_listen` only, so tailnet-only behind `tailscale serve`): `GET /healthz`
+  returns `200` with `{"whatsapp":"connected","since":<unix time>}` while every account's WhatsApp
+  link is up, and `503` otherwise with the state, `since` / `disconnected_at`, `last_connected_at`,
+  `reconnect_attempt` and `last_error` (ID and phone numbers redacted). `accounts` lists each account
+  by id. Point an uptime checker (e.g. Gatus, `[STATUS] == 200`) at it.
 - **Reconnects**: the client retries with exponential backoff and jitter (`whatsapp.reconnect_*`). If
   WhatsApp logs the device out, the session keys are wiped and the server waits for re-pairing.
 - **Webhook** (`webhook.url`): JSON POSTs for `disconnected` (after `disconnect_grace_secs`),

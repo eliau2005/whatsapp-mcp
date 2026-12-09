@@ -249,7 +249,7 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy: boo
 async fn ip_and_rate_limit(State(app): State<SharedApp>, mut req: Request, next: Next) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let ip = client_ip(req.headers(), peer, app.cfg.server.trust_proxy_headers);
-    if req.uri().path() != "/health"
+    if !matches!(req.uri().path(), "/health" | "/healthz")
         && let Err(wait) = app.http_limiter.check(&ip)
     {
         let mut resp = (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded\n").into_response();
@@ -298,6 +298,52 @@ async fn health(State(app): State<SharedApp>, Query(q): Query<HealthQuery>) -> R
         "accounts": accounts,
     });
     let status = if healthy { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    let mut resp = (status, axum::Json(body)).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// `GET /healthz` on the admin listener (tailnet only): is every WhatsApp
+/// link up? 200 when all accounts are connected, 503 otherwise, with the
+/// state, since when, and the last error. For external monitors (Gatus).
+/// No labels, phone numbers or message content: account ids only, and the
+/// error text is always run through ID / phone redaction.
+async fn healthz(State(app): State<SharedApp>) -> Response {
+    let mut all_connected = true;
+    let mut accounts = Vec::new();
+    for a in app.all_accounts() {
+        let wa = a.wa.status();
+        let connected = wa.state == crate::wa::ConnState::Connected;
+        all_connected &= connected;
+        let since = if connected { wa.last_connected_at } else { wa.last_disconnected_at };
+        let last_error = wa
+            .last_error
+            .as_deref()
+            .map(|e| crate::redact::redact_with(e, crate::redact::Options { ids: true, phones: true }).into_owned());
+        let mut entry = json!({
+            "account": a.id,
+            "whatsapp": wa.state.as_str(),
+            "since": since,
+        });
+        if !connected {
+            entry["last_error"] = json!(last_error);
+            entry["disconnected_at"] = json!(wa.last_disconnected_at);
+            entry["last_connected_at"] = json!(wa.last_connected_at);
+            entry["reconnect_attempt"] = json!(wa.reconnect_attempt);
+        }
+        accounts.push(entry);
+    }
+    let connected = all_connected && !accounts.is_empty();
+    // Top level: the first account that is down, else the first account
+    // (single-account setups need read only this).
+    let lead = accounts.iter().find(|a| a["whatsapp"] != "connected").or(accounts.first());
+    let mut body = lead.cloned().unwrap_or_else(|| json!({ "whatsapp": "no_account", "since": null }));
+    if let Some(o) = body.as_object_mut() {
+        o.remove("account");
+        o.insert("build".into(), json!(env!("WAMCP_BUILD")));
+        o.insert("accounts".into(), json!(accounts));
+    }
+    let status = if connected { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
     let mut resp = (status, axum::Json(body)).into_response();
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
@@ -403,6 +449,7 @@ fn with_common_layers(router: Router, app: SharedApp) -> Router {
 pub fn admin_router(app: SharedApp) -> Router {
     let router = crate::admin::routes()
         .route("/", get(|| async { axum::response::Redirect::to("/admin") }))
+        .route("/healthz", get(healthz))
         .with_state(app.clone());
     with_common_layers(router, app)
 }
