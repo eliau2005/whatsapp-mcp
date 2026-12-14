@@ -253,6 +253,10 @@ skipped, engine, language, error) is stored per message and survives restarts.
   dashboard's *Voice transcription* card. The key is stored in the encrypted database and never shown
   again; *Remove key* switches back to the local engine. Notes up to a minute use `speech:recognize`,
   longer ones `speech:longrunningrecognize`. The audio is sent to Google.
+- **Gemini API** instead of Speech-to-Text: set `google_api = "gemini"` under `[transcription]` and
+  paste a Google AI Studio key in the same dashboard field. The note is sent inline to `gemini_model`
+  (`gemini-flash-latest` by default) with a transcription prompt; no Cloud project setup or
+  Speech-to-Text API is needed. Transcripts are still stored with engine `google`.
 - **Local** ([whisper.cpp](https://github.com/ggml-org/whisper.cpp) on the CPU, one note at a time):
   the ivrit.ai Hebrew [whisper-large-v3-turbo](https://huggingface.co/ivrit-ai/whisper-large-v3-turbo-ggml)
   model, q8_0-quantised (874 MB download, roughly 1.2-1.5 GB of RAM while loaded, freed after 15 idle

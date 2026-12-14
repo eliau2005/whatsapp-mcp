@@ -1274,18 +1274,25 @@ async fn transcription_card(app: &App, csrf: &str) -> String {
     } else {
         card.push_str("<p class=hint>Automatic transcription is off in the config file (<code>transcription.enabled</code>). Claude can still ask for a transcript with <code>transcribe_voice</code>.</p>");
     }
+    let gemini = t.google_api == "gemini";
     let google = match (&st.google_paused, st.google_key_set) {
         (Some((until, why)), true) => format!(
-            "<span class=\"badge bad\">key rejected by Google</span><span class=sub>{}. Voice notes use the local engine; Google is tried again after {}. Check that the Speech-to-Text API is enabled in the key's Google Cloud project and that the key's API restrictions allow it, then save the key again.</span>",
+            "<span class=\"badge bad\">key rejected by Google</span><span class=sub>{}. Voice notes use the local engine; Google is tried again after {}. {} then save the key again.</span>",
             esc(why),
-            fmt_ts(*until)
+            fmt_ts(*until),
+            if gemini {
+                "Check that the key is a valid Gemini API (Google AI Studio) key,"
+            } else {
+                "Check that the Speech-to-Text API is enabled in the key's Google Cloud project and that the key's API restrictions allow it,"
+            }
         ),
         (_, true) => "<span class=\"badge ok\">API key set</span>".to_string(),
         _ => "<b>not configured</b>".to_string(),
     };
     let _ = write!(
         card,
-        r#"<ul class=plain><li><span>Google Speech-to-Text ({lang}): {google}<span class=sub>Used first when a key is set. The audio is sent to Google.</span></span></li>"#,
+        r#"<ul class=plain><li><span>{service} ({lang}): {google}<span class=sub>Used first when a key is set. The audio is sent to Google.</span></span></li>"#,
+        service = if gemini { format!("Google Gemini API, {}", esc(&t.gemini_model)) } else { "Google Speech-to-Text".to_string() },
         lang = esc(&t.google_language),
     );
     let local = if !st.local_compiled {
@@ -1318,8 +1325,10 @@ async fn transcription_card(app: &App, csrf: &str) -> String {
     let _ = write!(
         card,
         r#"<form method=post action="/admin/transcription/google-key" autocomplete=off style="margin-top:14px">{csrf}
-<div class=fields><label>Google Cloud API key<input type=password name=key autocomplete=off placeholder="{placeholder}"><span class=sub>Needs the Speech-to-Text API. Stored encrypted and never shown again.</span></label>
+<div class=fields><label>{key_label}<input type=password name=key autocomplete=off placeholder="{placeholder}"><span class=sub>{key_needs} Stored encrypted and never shown again.</span></label>
 <button name=action value=set>Save key</button>{clear}</div></form>"#,
+        key_label = if gemini { "Gemini API key (Google AI Studio)" } else { "Google Cloud API key" },
+        key_needs = if gemini { "Needs the Gemini API." } else { "Needs the Speech-to-Text API." },
         placeholder = if st.google_key_set { "A key is saved; paste a new one to replace it" } else { "AIza…" },
         clear = if st.google_key_set { "<button name=action value=clear class=secondary>Remove key</button>" } else { "" },
     );

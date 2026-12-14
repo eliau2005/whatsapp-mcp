@@ -167,7 +167,7 @@ fn parse_results(v: &Value, requested_language: &str) -> Transcript {
 }
 
 /// `iw-il` / `he-IL` -> `he`.
-fn normalize_language(code: &str) -> String {
+pub(super) fn normalize_language(code: &str) -> String {
     let base = code.split(['-', '_']).next().unwrap_or(code).to_ascii_lowercase();
     if base == "iw" { "he".into() } else { base }
 }

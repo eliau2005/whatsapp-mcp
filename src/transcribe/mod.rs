@@ -1,7 +1,8 @@
 //! Voice-note transcription.
 //!
-//! Engines: Google Speech-to-Text when the owner has set an API key in the
-//! dashboard (server-level, stored in the encrypted server database), else a
+//! Engines: Google when the owner has set an API key in the dashboard
+//! (server-level, stored in the encrypted server database): Cloud
+//! Speech-to-Text, or the Gemini API with `google_api = "gemini"`; else a
 //! local whisper.cpp model (`local-stt` feature). When Google fails for a
 //! message, the local engine takes over.
 //!
@@ -12,6 +13,7 @@
 //! are part of the full-text index.
 
 pub mod audio;
+pub mod gemini;
 pub mod google;
 #[cfg(feature = "local-stt")]
 pub mod local;
@@ -222,7 +224,7 @@ impl Stt {
             tracing::warn!(
                 error,
                 minutes = GOOGLE_PAUSE_SECS / 60,
-                "Google Speech-to-Text rejected the API key; using the local engine meanwhile"
+                "Google rejected the API key; using the local engine meanwhile"
             );
         }
         *p = Some((db::now() + GOOGLE_PAUSE_SECS, error.to_string()));
@@ -234,6 +236,16 @@ impl Stt {
         }
         let key = self.google_key.read().unwrap_or_else(|e| e.into_inner()).clone()?;
         let t = &self.cfg.transcription;
+        if t.google_api == "gemini" {
+            return Some(Arc::new(gemini::GeminiEngine {
+                http: self.http.clone(),
+                endpoint: t.gemini_endpoint.clone(),
+                api_key: key,
+                language: t.google_language.clone(),
+                model: t.gemini_model.clone(),
+                timeout: Duration::from_secs(t.max_duration_secs.clamp(120, 600)),
+            }));
+        }
         Some(Arc::new(google::GoogleEngine {
             http: self.http.clone(),
             endpoint: t.google_endpoint.clone(),
@@ -923,6 +935,55 @@ mod tests {
         assert!(e.stt.status().google_paused.is_none());
         e.stt.note_google_error("google: Google Speech-to-Text error (HTTP 503): backend down");
         assert!(e.stt.status().google_paused.is_none());
+    }
+
+    #[tokio::test]
+    async fn gemini_api_is_used_when_configured() {
+        use axum::routing::post;
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h2 = hits.clone();
+        let base = serve(axum::Router::new().route(
+            "/v1beta/models/{call}",
+            post(move |headers: axum::http::HeaderMap| {
+                let n = h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    assert_eq!(headers.get("x-goog-api-key").unwrap(), "AIzaStudio");
+                    if n == 0 {
+                        let text = r#"{"text": "מג'מיני", "language": "he"}"#;
+                        return (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({"candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": "STOP"}]})),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({"error": {"code": 403, "message": "API key was reported as leaked.", "status": "PERMISSION_DENIED"}})),
+                    )
+                }
+            }),
+        ))
+        .await;
+        let e = env(|c| {
+            c.transcription.google_api = "gemini".into();
+            c.transcription.gemini_endpoint = base.clone();
+            // Never contacted in this mode.
+            c.transcription.google_endpoint = "http://127.0.0.1:1".into();
+        })
+        .await;
+        let local = MockEngine::new("local", "מקומי");
+        e.stt.set_local_engine(Some(local.clone()));
+        e.stt.set_google_key(Some("AIzaStudio".into())).await.unwrap();
+
+        let a = voice(&e.acct, "A", db::now(), 5).await;
+        e.stt.cycle(&e.acct).await.unwrap();
+        let m = row(&e.acct, a).await;
+        assert_eq!((m.transcript.as_deref(), m.transcript_engine.as_deref()), (Some("מג'מיני"), Some("google")));
+        assert_eq!(local.calls(), 0);
+        // A rejected key falls back to the local engine and pauses Gemini like Speech-to-Text.
+        let b = voice(&e.acct, "B", db::now(), 5).await;
+        e.stt.cycle(&e.acct).await.unwrap();
+        assert_eq!(row(&e.acct, b).await.transcript_engine.as_deref(), Some("local"));
+        assert!(e.stt.status().google_paused.expect("paused").1.contains("leaked"));
     }
 
     #[tokio::test]
