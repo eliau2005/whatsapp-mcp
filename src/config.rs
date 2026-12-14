@@ -197,8 +197,8 @@ pub struct WebhookConfig {
     pub disconnect_grace_secs: u64,
 }
 
-/// Voice-note transcription. Google Speech-to-Text is used when the owner has
-/// set an API key in the dashboard; otherwise (and as a fallback) a local
+/// Voice-note transcription. Google (Speech-to-Text, or the Gemini API, see
+/// `google_api`) is used when the owner has set an API key in the dashboard; otherwise (and as a fallback) a local
 /// whisper.cpp model, downloaded on first use into `<data_dir>/models`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -240,7 +240,10 @@ pub struct TranscriptionConfig {
     /// Free the model's memory after this long without work (0 = keep loaded).
     pub unload_after_idle_secs: u64,
 
-    /// Language code for Google Speech-to-Text.
+    /// Which Google API the dashboard key is used with: `speech` (Cloud
+    /// Speech-to-Text) or `gemini` (Gemini API; works with a Google AI Studio key).
+    pub google_api: String,
+    /// Language code for Google (the expected language; a hint for Gemini).
     pub google_language: String,
     /// Optional Google recognition model (e.g. `latest_long`); empty = default.
     pub google_model: String,
@@ -248,6 +251,10 @@ pub struct TranscriptionConfig {
     pub google_endpoint: String,
     /// Concurrent Google requests per account.
     pub google_concurrency: usize,
+    /// Gemini model used with `google_api = "gemini"` (must accept audio input).
+    pub gemini_model: String,
+    /// Gemini API base URL.
+    pub gemini_endpoint: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -436,10 +443,13 @@ impl Default for TranscriptionConfig {
             language: "he".into(),
             beam_size: 5,
             unload_after_idle_secs: 900,
+            google_api: "speech".into(),
             google_language: "he-IL".into(),
             google_model: String::new(),
             google_endpoint: "https://speech.googleapis.com".into(),
             google_concurrency: 2,
+            gemini_model: "gemini-flash-latest".into(),
+            gemini_endpoint: "https://generativelanguage.googleapis.com".into(),
         }
     }
 }
@@ -641,7 +651,16 @@ impl TranscriptionConfig {
         if !sha.is_empty() && (sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit())) {
             bail!("transcription.model_sha256 must be 64 hex characters (or empty)");
         }
-        for (name, u) in [("model_url", &self.model_url), ("google_endpoint", &self.google_endpoint)] {
+        if !matches!(self.google_api.as_str(), "speech" | "gemini") {
+            bail!("transcription.google_api must be \"speech\" or \"gemini\"");
+        }
+        let m = &self.gemini_model;
+        if m.is_empty() || m.len() > 100 || !m.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) {
+            bail!("transcription.gemini_model is not a valid model name");
+        }
+        for (name, u) in
+            [("model_url", &self.model_url), ("google_endpoint", &self.google_endpoint), ("gemini_endpoint", &self.gemini_endpoint)]
+        {
             let parsed = url::Url::parse(u).with_context(|| format!("transcription.{name} is not a valid URL"))?;
             if !matches!(parsed.scheme(), "http" | "https") {
                 bail!("transcription.{name} must be an http(s) URL");

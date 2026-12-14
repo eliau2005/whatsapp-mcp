@@ -24,7 +24,7 @@ whatsapp-rust = { version = "0.8", default-features = false, features = [
     "sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native",
 ] }
 diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
-rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "functions"] }
 
 rmcp = { version = "3.12", features = ["server", "macros", "transport-streamable-http-server"] }
 axum = { version = "0.8", features = ["form", "json", "query"] }

@@ -109,10 +109,7 @@ impl App {
         started_at: i64,
     ) -> Self {
         let (http_limiter, auth_ip_limiter, auth_global_limiter) = Self::limiters(&cfg);
-        crate::redact::configure(crate::redact::Options {
-            ids: cfg.policy.redact_ids,
-            phones: cfg.policy.redact_phone_numbers,
-        });
+        crate::redact::configure(Self::stored_redaction(&cfg, &server_db));
         let stt = Stt::new(cfg.clone(), server_db.clone());
         Self {
             stt,
@@ -278,6 +275,39 @@ impl App {
     }
 
     /// Record a server-level event (accounts, OAuth, admin) in `server.db`.
+    /// Redaction settings: the config file's, unless changed in the dashboard.
+    fn stored_redaction(cfg: &Config, server_db: &Db) -> crate::redact::Options {
+        let flag = |k: &str, default: bool| {
+            server_db
+                .with(|c| crate::db::kv_get(c, k))
+                .ok()
+                .flatten()
+                .map(|v| v == "1")
+                .unwrap_or(default)
+        };
+        crate::redact::Options {
+            ids: flag("redact_ids", cfg.policy.redact_ids),
+            phones: flag("redact_phone_numbers", cfg.policy.redact_phone_numbers),
+        }
+    }
+
+    /// Change redaction (dashboard): applied at once, kept across restarts, audited.
+    pub async fn set_redaction(&self, o: crate::redact::Options, actor: &str) -> anyhow::Result<()> {
+        let actor = actor.to_string();
+        self.server_db
+            .call(move |c| {
+                let tx = c.transaction()?;
+                crate::db::kv_set(&tx, "redact_ids", if o.ids { "1" } else { "0" })?;
+                crate::db::kv_set(&tx, "redact_phone_numbers", if o.phones { "1" } else { "0" })?;
+                crate::db::audit(&tx, &actor, "set_redaction", None, None, "ok", &serde_json::json!({ "ids": o.ids, "phone_numbers": o.phones }))?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        crate::redact::configure(o);
+        Ok(())
+    }
+
     pub async fn server_audit(&self, actor: &str, action: &str, target: &str, detail: serde_json::Value) {
         let (a, ac, t) = (actor.to_string(), action.to_string(), target.to_string());
         let _ = self

@@ -119,7 +119,7 @@ under `MemoryDenyWriteExecute=yes`; its model is stored in the data directory, w
 |---|---|
 | `list_chats` | Chats by recency with unread counts and last-message preview, plus WhatsApp state (pinned, muted, archived), labels/tags and automatic categories; filter by name/number, unread, archived, `label` or `category`. |
 | `read_chat` | Messages of one chat (oldest first), paging back with the returned `cursor` (exact, never skips messages sharing a timestamp) or `before` / `after`. Reactions appear on the message they react to (`reactions: 👍×2 (Dana, me)`); edited messages are marked `(edited)` and deleted ones `(deleted by sender)`, with earlier text on request (`include_history`, `show_deleted`). Replies show who and what they quote (a short excerpt and its date), voice notes their transcript. |
-| `search_messages` | FTS5 full-text search (diacritics-insensitive, `prefix*`) over messages and voice-note transcripts, optionally per chat and time range. |
+| `search_messages` | FTS5 full-text search (diacritics-insensitive, `prefix*`) over messages and voice-note transcripts, optionally per chat and time range. Hebrew words also match with their prefix letters (ו ה ב כ ל מ ש): `צירים` finds `לצירים`, `פלא` finds `בפלא`. |
 | `search_contacts` | Contacts and chats by name or phone number. Returns JIDs for the other tools. |
 | `prepare_send` | Step 1 of sending: checks the policy and **stages** a text or a file (base64 or URL, SSRF-protected) without sending it. Returns a preview (recipient name + number/JID, the full text or file details, the message being replied to) and a single-use `confirm_token` (valid `policy.send_confirmation_ttl_secs`, default 10 min, bound to the Claude connection and the account). |
 | `confirm_send` | Step 2: sends **exactly** the staged payload (only the token is accepted; nothing can be changed). Marked destructive / open-world so Claude clients ask you first. Single use; refused for another connection, another account or after expiry. |
@@ -253,6 +253,10 @@ skipped, engine, language, error) is stored per message and survives restarts.
   dashboard's *Voice transcription* card. The key is stored in the encrypted database and never shown
   again; *Remove key* switches back to the local engine. Notes up to a minute use `speech:recognize`,
   longer ones `speech:longrunningrecognize`. The audio is sent to Google.
+- **Gemini API** instead of Speech-to-Text: set `google_api = "gemini"` under `[transcription]` and
+  paste a Google AI Studio key in the same dashboard field. The note is sent inline to `gemini_model`
+  (`gemini-flash-latest` by default) with a transcription prompt; no Cloud project setup or
+  Speech-to-Text API is needed. Transcripts are still stored with engine `google`.
 - **Local** ([whisper.cpp](https://github.com/ggml-org/whisper.cpp) on the CPU, one note at a time):
   the ivrit.ai Hebrew [whisper-large-v3-turbo](https://huggingface.co/ivrit-ai/whisper-large-v3-turbo-ggml)
   model, q8_0-quantised (874 MB download, roughly 1.2-1.5 GB of RAM while loaded, freed after 15 idle
@@ -291,8 +295,9 @@ Transcripts are third-party content like any message text and are returned insid
   mobile / landline formats such as `050-1234567`, `03-1234567`, `+972 50 …`, `972…`, and `+`-prefixed
   international numbers) become `[phone redacted]`. Dates, times, amounts, order and tracking
   numbers are left alone. The structured fields Claude needs to address chats (`jid=`, `phone=` of
-  chats and contacts) are not redacted. Switch with `policy.redact_ids` /
-  `policy.redact_phone_numbers` (both on by default).
+  chats and contacts) are not redacted. Turn each on or off under **Privacy** in the dashboard
+  (applies at once to every account, survives restarts, audited); `policy.redact_ids` /
+  `policy.redact_phone_numbers` (both on by default) are the defaults until you change them there.
 
 > **Upgrading from the on/off group switch:** `policy.groups_enabled` and the dashboard / CLI
 > `groups on|off` switch are gone. **After upgrading, Claude has no access to any group** until you
@@ -341,6 +346,11 @@ sandboxing CSP, and never render active content (HTML/SVG) on the server's origi
   `logged_out`, …; no names or numbers, the endpoint is public) and repeats the first one as `whatsapp`.
   `GET /health?require_connected=1` returns `503` unless every account is connected. The Docker image
   health check runs `whatsapp-mcp healthcheck`.
+- **Link monitor** (`server.admin_listen` only, so tailnet-only behind `tailscale serve`): `GET /healthz`
+  returns `200` with `{"whatsapp":"connected","since":<unix time>}` while every account's WhatsApp
+  link is up, and `503` otherwise with the state, `since` / `disconnected_at`, `last_connected_at`,
+  `reconnect_attempt` and `last_error` (ID and phone numbers redacted). `accounts` lists each account
+  by id. Point an uptime checker (e.g. Gatus, `[STATUS] == 200`) at it.
 - **Reconnects**: the client retries with exponential backoff and jitter (`whatsapp.reconnect_*`). If
   WhatsApp logs the device out, the session keys are wiped and the server waits for re-pairing.
 - **Webhook** (`webhook.url`): JSON POSTs for `disconnected` (after `disconnect_grace_secs`),
@@ -360,6 +370,11 @@ sandboxing CSP, and never render active content (HTML/SVG) on the server's origi
   all encrypted media, encrypted again as a whole. Restoring needs the same `db_key` (and the
   passphrase, if one was used). Backups made by single-account versions still restore (they are
   migrated into account *main* on the next start).
+- **Which build is running**: `whatsapp-mcp --version` and `GET /health` (`build`) show the version
+  and the commit it was built from; the startup log names every MCP tool exposed.
+  `whatsapp-mcp tools` lists exactly the tools Claude gets with your config (with two-step sending,
+  `send_message` / `send_file` are not among them and calls to them are refused). After an upgrade
+  that adds or removes tools, reconnect the connector in Claude so it fetches the new list.
 - **Status**: `whatsapp-mcp status [--account work]`, `whatsapp-mcp groups list --account work`,
   `whatsapp-mcp exclude list --account work`, `whatsapp-mcp allowlist list --account work`
   (`--account` is only needed with several accounts).

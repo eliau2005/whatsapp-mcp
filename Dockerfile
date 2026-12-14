@@ -14,12 +14,15 @@ ENV GGML_NATIVE=${GGML_NATIVE}
 WORKDIR /src
 
 # Build dependencies first so they are cached across source changes.
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs \
  && cargo build --release --locked \
  && rm -rf src target/release/deps/whatsapp_mcp* target/release/whatsapp-mcp* \
           target/release/.fingerprint/whatsapp-mcp-*
 
+# Build identifier shown by --version, /health and `tools` (pass the commit).
+ARG WAMCP_BUILD=unknown
+ENV WAMCP_BUILD=${WAMCP_BUILD}
 COPY src ./src
 COPY config.example.toml ./
 # COPY keeps host mtimes, which can be older than the placeholder build: force a rebuild.

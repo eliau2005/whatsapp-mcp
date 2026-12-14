@@ -75,7 +75,8 @@ allow_private_url_fetch = false
 allow_mark_read = false
 # Redact sensitive numbers in message content returned to Claude:
 # Israeli ID numbers -> [ID redacted], phone numbers -> [phone redacted].
-# Chat/contact JIDs and phone= fields are not redacted.
+# Chat/contact JIDs and phone= fields are not redacted. These are defaults:
+# the dashboard (Privacy) can change them at runtime, and its choice wins.
 redact_ids = true
 redact_phone_numbers = true
 # Two-step sending: prepare_send returns a preview + single-use token,
@@ -101,7 +102,7 @@ recovery_auto_max_age_days = 30    # new failures younger than this are queued a
 
 [transcription]
 # Voice notes are transcribed automatically once downloaded. Engine: Google
-# Speech-to-Text when an API key is set in the dashboard (/admin; stored
+# (Speech-to-Text or the Gemini API, see google_api) when an API key is set in the dashboard (/admin; stored
 # encrypted, never shown back), otherwise -- and as a fallback when Google
 # fails -- a local whisper.cpp model (ivrit.ai Hebrew), downloaded on first use.
 enabled = true
@@ -122,11 +123,17 @@ threads = 0                        # 0 = CPU cores - 1 (max 8)
 language = "he"                    # or "auto" to detect the language per note
 beam_size = 5                      # 1 = greedy decoding (faster, slightly less accurate)
 unload_after_idle_secs = 900       # free the model's memory when idle (0 = keep loaded)
-# Google Speech-to-Text v1 (REST, API key).
-google_language = "he-IL"
+# Google (REST, API key). google_api chooses what the dashboard key is used with:
+#   "speech"  Cloud Speech-to-Text v1 (the key's project needs that API and billing)
+#   "gemini"  Gemini API: the audio goes to gemini_model with a transcription prompt.
+#             Works with a plain Google AI Studio key.
+google_api = "speech"
+google_language = "he-IL"          # expected language (a hint for Gemini)
 google_model = ""                  # e.g. "latest_long"; empty = Google's default
 google_endpoint = "https://speech.googleapis.com"
 google_concurrency = 2
+gemini_model = "gemini-flash-latest"   # any Gemini model that accepts audio
+gemini_endpoint = "https://generativelanguage.googleapis.com"
 
 [webhook]
 # Slack/Discord/ntfy-compatible JSON POST on disconnects, logout, pairing, approvals.

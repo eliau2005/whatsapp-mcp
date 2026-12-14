@@ -631,6 +631,12 @@ impl Wa {
         ))
     }
 
+    /// Change the connection status directly (tests have no WhatsApp link).
+    #[cfg(test)]
+    pub fn set_status_for_test(&self, f: impl FnOnce(&mut WaStatus)) {
+        self.inner.update(f);
+    }
+
     /// Run the event handler on one event (tests drive read sync through it).
     #[cfg(test)]
     pub async fn handle_event_for_test(&self, event: Event) -> Result<()> {
@@ -1425,6 +1431,7 @@ impl Inner {
                         s.state = ConnState::Disconnected;
                     }
                     s.last_disconnected_at = Some(db::now());
+                    s.last_error = Some(format!("disconnected: {reason}"));
                     s.reconnect_attempt = self.failures.load(Ordering::SeqCst);
                 });
                 let inner = self.clone();

@@ -21,7 +21,9 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
     GGML_NATIVE=OFF \
     GGML_CPU_ARM_ARCH=${GGML_CPU_ARM_ARCH}
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+ARG WAMCP_BUILD=unknown
+ENV WAMCP_BUILD=${WAMCP_BUILD}
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY config.example.toml ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
