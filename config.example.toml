@@ -49,6 +49,28 @@ skip_history_sync = false
 # overtakes its message after a reconnect) is remembered this long.
 read_marker_ttl_days = 30
 
+[history]
+# When a phone is linked it sends its chat history once. With full_sync the
+# server asks for as much as possible (registering the way WhatsApp for Windows
+# does); without it the phone sends roughly the last three months. This is only
+# asked while linking: after changing it, unlink and link the phone again.
+full_sync = true
+# Days to ask for (0 = no number). The phone decides what it sends: WhatsApp for
+# Windows asks for 365, and other projects report about three years when asking
+# for 3650. If linking fails or brings less than before, try 1095 or 365.
+full_sync_days = 3650
+full_sync_size_mb = 10240          # size limit to ask for (0 = none)
+# Introduce a new link as WhatsApp for Windows, matching the request above. If
+# linking fails, try false. An already linked device keeps its identity.
+windows_identity = true
+storage_quota_mb = 10240           # announced to the phone as a hint (0 = none)
+# fetch_history: older messages of one chat, requested from the phone page by page.
+pull_page_size = 50                # messages per request (what WhatsApp Web uses)
+pull_interval_secs = 10            # at most one request per this many seconds
+pull_daily_cap = 1000              # requests per 24 h, then it continues the next day (0 = off)
+pull_timeout_secs = 60             # wait this long for the phone's answer
+pull_max_attempts = 4              # unanswered requests in a row before a chat is given up
+
 [limits]
 send_per_minute = 10
 send_per_hour = 120
@@ -88,6 +110,7 @@ send_confirmation_ttl_secs = 600   # token validity
 [media]
 max_download_bytes = 104857600     # media larger than this is not auto-downloaded
 download_history_media = true
+history_media_max_age_days = 90    # older history media is fetched only on demand (0 = no limit)
 download_concurrency = 4
 signed_url_ttl_secs = 300          # validity of download_media links
 max_inline_image_bytes = 3500000   # larger images are returned as links

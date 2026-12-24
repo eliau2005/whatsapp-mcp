@@ -399,7 +399,7 @@ async fn oauth_flow_mcp_tools_and_policies() {
     // mark_read is not offered unless policy.allow_mark_read is enabled.
     assert_eq!(
         tool_names(&h, &access, &session).await,
-        ["awaiting_reply", "cancel_scheduled", "chat_digest", "chat_stats", "confirm_send", "download_media", "get_summaries", "list_accounts", "list_chats", "list_labels", "list_media", "list_scheduled", "prepare_send", "react", "read_chat", "retry_media", "save_summary", "schedule_message", "search_contacts", "search_messages", "send_file", "send_message", "tag_chats", "transcribe_voice"]
+        ["awaiting_reply", "cancel_scheduled", "chat_digest", "chat_stats", "confirm_send", "download_media", "fetch_history", "get_summaries", "list_accounts", "list_chats", "list_labels", "list_media", "list_scheduled", "prepare_send", "react", "read_chat", "retry_media", "save_summary", "schedule_message", "search_contacts", "search_messages", "send_file", "send_message", "tag_chats", "transcribe_voice"]
     );
     let (err, text) = call_tool(&h.router, &access, &session, "mark_read", json!({"chat": "+15550001111"})).await;
     assert!(err || text.contains("not found") || text.contains("disabled") || text.contains("Unknown"), "{text}");
@@ -881,7 +881,7 @@ async fn two_step_sending() {
     let session = mcp_session(&h.router, &alice).await;
     // Default: only two-step sending is offered.
     let names = tool_names(&h, &alice, &session).await;
-    assert_eq!(names, ["awaiting_reply", "cancel_scheduled", "chat_digest", "chat_stats", "confirm_send", "download_media", "get_summaries", "list_accounts", "list_chats", "list_labels", "list_media", "list_scheduled", "prepare_send", "react", "read_chat", "retry_media", "save_summary", "schedule_message", "search_contacts", "search_messages", "tag_chats", "transcribe_voice"]);
+    assert_eq!(names, ["awaiting_reply", "cancel_scheduled", "chat_digest", "chat_stats", "confirm_send", "download_media", "fetch_history", "get_summaries", "list_accounts", "list_chats", "list_labels", "list_media", "list_scheduled", "prepare_send", "react", "read_chat", "retry_media", "save_summary", "schedule_message", "search_contacts", "search_messages", "tag_chats", "transcribe_voice"]);
     let (_, text) = call_tool(&h.router, &alice, &session, "send_message", json!({"to": "+15550001111", "text": "hi"})).await;
     assert!(!text.contains("Sent."), "{text}");
 
@@ -1521,6 +1521,207 @@ async fn list_media_and_retry_media() {
     let mut req = form("/admin/media/recover", &[("csrf", "wrong"), ("account", "main")]);
     req.headers_mut().insert(header::COOKIE, cookie.parse().unwrap());
     assert_eq!(send(&h.router, req).await.0, StatusCode::FORBIDDEN);
+}
+
+/// A history sync chunk as the library delivers it (zlib, here uncompressed blocks).
+fn history_event(hs: &whatsapp_rust::waproto::whatsapp::HistorySync, session: Option<&str>) -> whatsapp_rust::prelude::Event {
+    use whatsapp_rust::prelude::*;
+    let raw = hs.encode_to_vec();
+    assert!(raw.len() < 65_535, "one stored block");
+    let mut z = vec![0x78, 0x01, 0x01];
+    let len = raw.len() as u16;
+    z.extend(len.to_le_bytes());
+    z.extend((!len).to_le_bytes());
+    z.extend(&raw);
+    let (a, b) = raw.iter().fold((1u32, 0u32), |(a, b), x| {
+        let a = (a + u32::from(*x)) % 65_521;
+        (a, (b + a) % 65_521)
+    });
+    z.extend(((b << 16) | a).to_be_bytes());
+    let h = whatsapp_rust::wacore::types::events::LazyHistorySync::new(z.into(), raw.len(), hs.sync_type as i32, None, None)
+        .with_peer_data_request_session_id(session.map(str::to_string));
+    Event::HistorySync(Box::new(h))
+}
+
+fn history_message(id: &str, ts: i64, message: whatsapp_rust::prelude::wa::Message) -> whatsapp_rust::prelude::wa::HistorySyncMsg {
+    use whatsapp_rust::prelude::*;
+    let mut w = wa::WebMessageInfo::default();
+    let mut k = wa::MessageKey::default();
+    k.id = Some(id.into());
+    k.from_me = Some(false);
+    w.key = MessageField::some(k);
+    w.message = MessageField::some(message);
+    w.message_timestamp = Some(ts as u64);
+    let mut hm = wa::HistorySyncMsg::default();
+    hm.message = MessageField::some(w);
+    hm
+}
+
+fn voice_message() -> whatsapp_rust::prelude::wa::Message {
+    use whatsapp_rust::prelude::*;
+    let mut m = wa::Message::default();
+    m.audio_message = MessageField::some({
+        let mut a = wa::message::AudioMessage::default();
+        a.ptt = Some(true);
+        a.seconds = Some(5);
+        a.mimetype = Some("audio/ogg; codecs=opus".into());
+        a.direct_path = Some("/v/x?oe=1".into());
+        a.media_key = Some(vec![7; 32]);
+        a.file_sha256 = Some(vec![1; 32]);
+        a.file_enc_sha256 = Some(vec![2; 32]);
+        a.file_length = Some(4096);
+        a
+    });
+    m
+}
+
+/// Linking the phone again replays history over an existing database: what is
+/// stored stays as it is, and old messages arrive quietly.
+#[tokio::test]
+async fn relinking_keeps_existing_data() {
+    use whatsapp_rust::prelude::{MessageBuilderExt, wa};
+    let h = harness().await;
+    let chat = "972501111111@s.whatsapp.net";
+    let now = db::now();
+    let day = 86_400;
+    h.acct()
+        .db
+        .call(move |c| {
+            db::insert_message(c, &text_msg(chat, "LIVE1", chat, now - 2 * day, "first"))?;
+            db::insert_message(c, &text_msg(chat, "LIVE2", chat, now - day, "second"))?;
+            c.execute("UPDATE messages SET is_read = 1, transcript = 'kept', transcript_status = 'done' WHERE id = 'LIVE1'", [])?;
+            db::recompute_unread(c, chat)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let snapshot = |db: crate::db::Db| async move {
+        db.call(|c| {
+            Ok(c.prepare("SELECT id, is_read, source, media_status, transcript, transcript_status FROM messages ORDER BY ts")?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    };
+
+    // Full-sync chunks: the unread count is repeated on every part of the
+    // chat, also on parts that only hold messages from years ago.
+    let mut hs = wa::HistorySync::default();
+    hs.sync_type = wa::history_sync::HistorySyncType::FULL;
+    let mut conv = wa::Conversation::default();
+    conv.id = chat.into();
+    conv.unread_count = Some(1);
+    conv.messages.push(history_message("LIVE1", now - 2 * day, wa::Message::text("first")));
+    conv.messages.push(history_message("OLD1", now - 800 * day, wa::Message::text("from long ago")));
+    conv.messages.push(history_message("OLDVOICE", now - 700 * day, voice_message()));
+    hs.conversations.push(conv);
+    for _ in 0..2 {
+        h.acct().wa.handle_event_for_test(history_event(&hs, None)).await.unwrap();
+    }
+    let rows = snapshot(h.acct().db.clone()).await.unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(ids, ["OLD1", "OLDVOICE", "LIVE1", "LIVE2"], "no duplicates");
+    assert!(rows[0].1 && rows[1].1, "old messages arrive read: {rows:?}");
+    assert_eq!(rows[1].3.as_deref(), Some("skipped"), "old media is not downloaded");
+    assert!(rows[1].5.is_none(), "and not transcribed");
+    assert_eq!((rows[2].2.as_str(), rows[2].4.as_deref(), rows[2].5.as_deref()), ("live", Some("kept"), Some("done")));
+    assert!(rows[2].1 && !rows[3].1, "the read state of stored messages is unchanged");
+    let unread = h.acct().db.call(move |c| Ok(db::get_chat(c, chat)?.unwrap().unread_count)).await.unwrap();
+    assert_eq!(unread, 1);
+    // The transcription worker's own selection leaves it alone too.
+    let queued = h
+        .acct()
+        .db
+        .call(|c| {
+            let since = db::transcription_anchor(c)? - 30 * 86_400;
+            db::queue_new_transcriptions(c, true, false, since)
+        })
+        .await
+        .unwrap();
+    assert_eq!(queued, 0);
+}
+
+#[tokio::test]
+async fn fetch_history_end_to_end() {
+    use whatsapp_rust::prelude::{MessageBuilderExt, wa};
+    let h = harness().await;
+    let (_client_id, tokens) = obtain_tokens(&h).await;
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let session = mcp_session(&h.router, &access).await;
+    let chat = "972501111111@s.whatsapp.net";
+    let group = "120363000000000001@g.us";
+
+    let (err, text) = call_tool(&h.router, &access, &session, "fetch_history", json!({})).await;
+    assert!(!err && text.contains("No chat is being fetched") && text.contains("0 of 1000"), "{text}");
+    let (err, text) = call_tool(&h.router, &access, &session, "fetch_history", json!({"chat": chat})).await;
+    assert!(err && text.contains("no message of this chat is stored"), "{text}");
+
+    h.acct()
+        .db
+        .call(move |c| {
+            db::insert_message(c, &text_msg(chat, "M1", chat, 1_790_000_000, "hello"))?;
+            db::insert_message(c, &text_msg(group, "G1", chat, 1_790_000_000, "secret"))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // A group that is not shared cannot be fetched.
+    let (err, text) = call_tool(&h.router, &access, &session, "fetch_history", json!({"chat": group})).await;
+    assert!(err && text.contains("not shared"), "{text}");
+    let (err, text) = call_tool(&h.router, &access, &session, "fetch_history", json!({"until": "2020-01-01"})).await;
+    assert!(err && text.contains("which chat"), "{text}");
+    let (err, text) = call_tool(&h.router, &access, &session, "fetch_history", json!({"chat": chat, "until": "2026-12-01"})).await;
+    assert!(!err && text.contains("already goes back"), "{text}");
+
+    let (err, text) = call_tool(&h.router, &access, &session, "fetch_history", json!({"chat": "+972501111111"})).await;
+    assert!(!err && text.contains("Queued") && text.contains("status=queued") && text.contains("not connected"), "{text}");
+    // Asking again reports progress instead of starting over.
+    let (_, text) = call_tool(&h.router, &access, &session, "fetch_history", json!({"chat": chat})).await;
+    assert!(!text.contains("Queued.") && text.contains("status=queued"), "{text}");
+    h.acct().db.call(|c| Ok(c.execute("UPDATE history_pulls SET status = 'done'", [])?)).await.unwrap();
+    let (_, text) = call_tool(&h.router, &access, &session, "fetch_history", json!({"chat": chat})).await;
+    assert!(text.contains("status=done"), "a finished chat is not fetched again: {text}");
+    let (_, text) = call_tool(&h.router, &access, &session, "fetch_history", json!({"chat": chat, "until": "2010-01-01"})).await;
+    assert!(text.contains("status=queued"), "unless an earlier date is asked for: {text}");
+
+    // The phone's answer is matched by its session id and stored like history,
+    // without touching the chat's current state.
+    let mut hs = wa::HistorySync::default();
+    hs.sync_type = wa::history_sync::HistorySyncType::ON_DEMAND;
+    let mut conv = wa::Conversation::default();
+    conv.id = chat.into();
+    conv.unread_count = Some(1);
+    conv.archived = Some(true);
+    conv.end_of_history_transfer_type =
+        Some(wa::conversation::EndOfHistoryTransferType::COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY);
+    conv.messages.push(history_message("M0", 1_600_000_000, wa::Message::text("much older")));
+    hs.conversations.push(conv);
+    let mut answer = h.acct().wa.expect_history_for_test("S1");
+    h.acct().wa.handle_event_for_test(history_event(&hs, Some("OTHER"))).await.unwrap();
+    assert!(answer.try_recv().is_err(), "another request's answer");
+    h.acct().wa.handle_event_for_test(history_event(&hs, Some("S1"))).await.unwrap();
+    let page = answer.await.unwrap();
+    assert_eq!((page.received, page.stored), (1, 0), "already stored by the first event");
+    assert_eq!(page.oldest.unwrap().id, "M0");
+    assert_eq!(page.remaining, db::history::Remaining::Nothing);
+    let state = h.acct().db.call(move |c| Ok(db::get_chat(c, chat)?.unwrap())).await.unwrap();
+    assert!(!state.archived);
+    let (_, text) = call_tool(&h.router, &access, &session, "read_chat", json!({"chat": chat})).await;
+    assert!(text.contains("much older"), "{text}");
+
+    let (_, text) = call_tool(&h.router, &access, &session, "fetch_history", json!({"chat": chat, "stop": true})).await;
+    assert!(text.contains("Stopped.") && text.contains("status=stopped"), "{text}");
+    let audit = h.acct().db.call(|c| db::recent_audit(c, 20)).await.unwrap();
+    assert_eq!(audit.iter().filter(|a| a.action == "fetch_history").count(), 3);
 }
 
 #[tokio::test]

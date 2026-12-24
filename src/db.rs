@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::crypto::{Key32, sqlcipher_key_pragma};
 
+pub mod history;
 pub mod insights;
 
 #[derive(Clone)]
@@ -485,6 +486,35 @@ const MIGRATIONS: &[&str] = &[
     END;
     INSERT INTO messages_fts(rowid, text, sender_name, transcript, search_stems)
         SELECT rowid, text, sender_name, transcript, wa_stems(text, transcript) FROM messages;
+    "#,
+    r#"
+    -- older history pulls
+    -- Chats whose older messages are being requested from the phone, page by
+    -- page (see db/history.rs). The cursor is the oldest message the phone
+    -- sent so far, which may be one that is not stored.
+    CREATE TABLE history_pulls (
+        chat_jid TEXT PRIMARY KEY,
+        status TEXT NOT NULL,              -- queued / done / failed / stopped
+        detail TEXT,
+        until_ts INTEGER,
+        cursor_id TEXT,
+        cursor_from_me INTEGER,
+        cursor_ts INTEGER,
+        -- 1 once the phone answered to the chat's LID instead of its number.
+        use_lid INTEGER NOT NULL DEFAULT 0,
+        requests INTEGER NOT NULL DEFAULT 0,
+        messages INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        not_before INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX history_pulls_queue ON history_pulls(updated_at) WHERE status = 'queued';
+    -- Times of recent requests, for the daily cap.
+    CREATE TABLE history_requests (at INTEGER NOT NULL);
+    -- The unread count is recomputed on every insert: without this, storing a
+    -- long chat's history gets slower with every message.
+    CREATE INDEX messages_unread ON messages(chat_jid) WHERE from_me = 0 AND is_read = 0;
     "#,
 ];
 
@@ -2226,6 +2256,7 @@ fn move_org_rows(conn: &Connection, lid: &str, pn: &str) -> Result<()> {
         ("reactions", "reactor_jid"),
         ("message_versions", "chat_jid"),
         ("pending_mutations", "chat_jid"),
+        ("history_pulls", "chat_jid"),
     ] {
         conn.execute(&format!("UPDATE OR IGNORE {table} SET {col} = ?2 WHERE {col} = ?1"), params![lid, pn])?;
         conn.execute(&format!("DELETE FROM {table} WHERE {col} = ?1"), params![lid])?;

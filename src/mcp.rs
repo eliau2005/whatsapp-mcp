@@ -597,6 +597,20 @@ pub struct RetryMediaParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FetchHistoryParams {
+    /// Chat whose older messages to fetch (JID or phone number). Omit to see the progress of all chats.
+    pub chat: Option<String>,
+    /// Stop once the stored history reaches back to this time (ISO 8601, YYYY-MM-DD or
+    /// unix seconds). Omit to go back as far as the phone allows.
+    pub until: Option<String>,
+    /// Stop fetching this chat (what was fetched stays).
+    pub stop: Option<bool>,
+    /// WhatsApp account to use (name or phone number). Only needed when this
+    /// connection has access to more than one account; see list_accounts.
+    pub account: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListMediaParams {
     /// Only media in this chat (JID or phone number); omit to search all chats.
     pub chat: Option<String>,
@@ -2792,6 +2806,118 @@ impl WhatsAppMcp {
                 out.push_str(&hint);
                 out.push('\n');
             }
+        }
+        ok(out)
+    }
+
+    #[tool(
+        description = "Fetch OLDER messages of one chat from the user's phone, for when read_chat / search_messages stop at a date although the chat goes back further. Queues the chat; the server then asks the phone for about 50 messages at a time, going back until `until`, or as far as the phone allows. It runs in the background, rate limited, while WhatsApp is connected and the phone is online: a long chat takes a while. Call it again (same chat, or without arguments for all chats) to see progress, or with stop=true to stop. Only the user's own phone is contacted. Needs at least one stored message of the chat to start from.",
+        annotations(title = "Fetch older messages", read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
+    )]
+    async fn fetch_history(
+        &self,
+        Parameters(p): Parameters<FetchHistoryParams>,
+        Extension(parts): Extension<axum::http::request::Parts>,
+    ) -> ToolResult {
+        use db::history::QueueOutcome;
+        let acct = match self.account(&parts, p.account.as_deref()).await {
+            Ok(a) => a,
+            Err(e) => return fail(e),
+        };
+        let chat = match &p.chat {
+            Some(c) => match self.resolve_chat(&acct, c).await {
+                Ok(c) => Some(c),
+                Err(e) => return fail(e),
+            },
+            None if p.until.is_some() || p.stop == Some(true) => return fail("say which chat (`chat`)"),
+            None => None,
+        };
+        let until = match p.until.as_deref().map(parse_time).transpose() {
+            Ok(v) => v,
+            Err(e) => return fail(e),
+        };
+        let mut out = String::new();
+        if let Some(chat) = chat.clone() {
+            let who = actor(&parts);
+            if p.stop == Some(true) {
+                let stopped = self
+                    .db(&acct, move |c| {
+                        let stopped = db::history::stop_history_pull(c, &chat)?;
+                        db::audit(c, &who, "fetch_history", Some(&chat), None, "stopped", &serde_json::json!({ "was_queued": stopped }))?;
+                        Ok(stopped)
+                    })
+                    .await?;
+                out.push_str(if stopped { "Stopped.\n" } else { "This chat was not being fetched.\n" });
+            } else {
+                // Asking again about a chat that is being fetched, or that was fetched
+                // completely, only reports progress.
+                let c2 = chat.clone();
+                let known = self
+                    .db(&acct, move |c| db::history::get_history_pull(c, &c2))
+                    .await?
+                    .is_some_and(|h| match h.status.as_str() {
+                        "queued" => until.is_none() || h.until_ts == until,
+                        "done" => h.until_ts == until,
+                        _ => false,
+                    });
+                if !known {
+                    match acct.wa.queue_history(&chat, until).await {
+                        Ok(QueueOutcome::Queued { oldest }) => {
+                            let detail = serde_json::json!({ "until": until, "oldest": oldest });
+                            self.db(&acct, move |c| db::audit(c, &who, "fetch_history", Some(&chat), None, "ok", &detail)).await?;
+                            let _ = writeln!(out, "Queued. The oldest stored message is from {}.", fmt_ts(oldest));
+                        }
+                        Ok(QueueOutcome::AlreadyThere { oldest }) => {
+                            return ok(format!("Nothing to fetch: the stored history already goes back to {}.", fmt_ts(oldest)));
+                        }
+                        Ok(QueueOutcome::NoAnchor) => {
+                            return fail(
+                                "no message of this chat is stored, so there is no point to go back from. The phone sends \
+                                 a chat's history when the device is linked; otherwise try again after the next message in the chat.",
+                            );
+                        }
+                        Err(e) => return fail(e.to_string()),
+                    }
+                }
+            }
+        }
+        let st = match acct.wa.history_status(chat).await {
+            Ok(st) => st,
+            Err(e) => {
+                tracing::error!(error = %e, "older-history status");
+                return fail("could not read the progress (database error)");
+            }
+        };
+        if st.pulls.is_empty() {
+            out.push_str("No chat is being fetched.\n");
+        }
+        for h in &st.pulls {
+            let _ = write!(
+                out,
+                "chat={} status={} new_messages={} requests={}",
+                h.chat_jid, h.status, h.messages, h.requests
+            );
+            if let Some(t) = h.oldest_stored {
+                let _ = write!(out, " oldest_message={}", fmt_ts(t));
+            }
+            if let Some(t) = h.until_ts {
+                let _ = write!(out, " until={}", fmt_ts(t));
+            }
+            if let Some(d) = &h.detail {
+                let _ = write!(out, " ({})", untrusted::sanitize(d, 200));
+            }
+            if let Some(t) = h.not_before.filter(|t| h.status == "queued" && *t > db::now()) {
+                let _ = write!(out, " next_try={}", fmt_ts(t));
+            }
+            out.push('\n');
+        }
+        let _ = writeln!(out, "Requests to the phone in the last 24 h: {} of {}.", st.used_24h, st.daily_cap);
+        if !st.enabled {
+            out.push_str("Fetching older history is turned off on this server (history.pull_daily_cap = 0).\n");
+        } else if !st.connected {
+            out.push_str("WhatsApp is not connected: fetching continues when it is.\n");
+        } else if let Some(t) = st.paused_until {
+            let _ = writeln!(out, "Paused until {} (the phone was just linked).", fmt_ts(t));
         }
         ok(out)
     }

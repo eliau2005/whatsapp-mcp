@@ -75,7 +75,8 @@ Then:
    docker compose exec whatsapp-mcp whatsapp-mcp pair                 # QR code in the terminal
    docker compose exec whatsapp-mcp whatsapp-mcp pair --phone +15551234567
    ```
-   WhatsApp sends your recent history once, right after linking, and it is stored automatically.
+   WhatsApp sends your chat history once, right after linking, and it is stored automatically (see
+   *Chat history* for how much).
 2. **Connect Claude**: in Claude, go to Settings → Connectors → *Add custom connector* and enter
    `https://<host>/mcp`. Claude registers itself, and you approve on the consent screen with your
    password + TOTP code, then choose which WhatsApp account(s) this connection may use.
@@ -128,6 +129,7 @@ under `MemoryDenyWriteExecute=yes`; its model is stored in the data directory, w
 | `download_media` | **Images** come back directly as image content. Other files come back as a **signed URL** valid for `media.signed_url_ttl_secs` (default 5 min). Media not stored yet is downloaded on the spot; if WhatsApp's link expired or the file was deleted from its CDN, the **phone is asked to re-upload it** (see *Media recovery*). |
 | `list_media` | Media (image / video / audio / voice / document / sticker) in one chat or across chats, newest first, filtered by kind, sender (name, phone number or `me`), time range and download status, with paging. Answers "all documents Beni sent this month" in one call; returns message ids for `download_media`. |
 | `retry_media` | Queue failed media for **recovery** by message ids, chat and/or time range (`from` alone = all failed since a date); reports how many were queued and the queue's progress. Without arguments it only reports progress. |
+| `fetch_history` | Fetch **older messages** of one chat from the phone, page by page in the background, back to `until` or as far as the phone allows (see *Chat history*). Calling it again reports progress; `stop` ends it. Without arguments it reports all chats being fetched. |
 | `list_accounts` | The WhatsApp accounts this connection may use (name, phone number, state). |
 | `list_labels` | WhatsApp labels and custom chat lists (synced, read-only), custom tags (server-side) with chat counts, and the automatic categories. |
 | `tag_chats` | Add/remove custom tags on chats; tags are created on the fly and never sent to WhatsApp. Also manageable in the dashboard (`/admin/labels`). |
@@ -205,6 +207,38 @@ applied when the message is stored. **/admin/unread** (or `whatsapp-mcp unread`)
 and when the phone last reported a read; it can re-sync the app-state read marks from WhatsApp and
 mark a stale chat read locally (no receipt is sent). Every receipt is logged under the `receipts`
 log target.
+### Chat history
+
+**When linking**, the phone sends its history once, in parts over several minutes; keep WhatsApp open
+on the phone and do not restart the server meanwhile, because parts that are lost are not sent again.
+How much is up to the phone; the server can only ask. With `history.full_sync` (on by default) it
+links the way WhatsApp for Windows does and asks for `history.full_sync_days` (3650) days; without it
+the phone sends roughly the last three months. WhatsApp for Windows itself asks for 365 days; other
+projects that ask for 3650 report about three years, and in one case everything the phone had. If
+linking fails, set `windows_identity = false`; if it brings less than expected, set `full_sync_days` to
+`1095` or `365`. Then link again.
+
+The request is part of the registration, so **a device that is already linked has to be linked
+again** for a change to take effect: take a backup, then *Unlink device* and *Show QR code* in the
+dashboard. The database stays: messages that are already stored are recognised by their id and left as
+they are (read state, transcripts, tags, edits), and scheduled messages stay scheduled. While the
+phone is unlinked nothing can be sent, so link again before the next one is due.
+
+Old messages arrive quietly: they are stored as read, media older than
+`media.history_media_max_age_days` (90) is not downloaded until someone asks for it (`download_media`
+gets it from the phone), and old voice notes are not transcribed automatically (see *Voice notes*).
+
+**Afterwards**, `fetch_history` asks the phone for the messages before the oldest known one of a chat,
+`history.pull_page_size` (50) at a time, and repeats until the phone has no more, refuses, or `until`
+is reached. At most one request goes out every `history.pull_interval_secs` (10 s) and
+`history.pull_daily_cap` (1000) per 24 h; a longer chat continues the next day and after a restart. It
+needs one stored message to start from, and the phone must be online. Expect it to fill gaps rather than
+to go much deeper than linking did: WhatsApp's own default limit for these requests is about three
+years, and phones are reported to answer without messages beyond what the full sync covered. A person's
+chat is addressed by phone number first and by LID if that stays unanswered (phones are reported to
+ignore the LID).
+Requests go to your own phone only.
+
 ### Media recovery
 
 WhatsApp media links are signed and expire (the `oe=` parameter of the link), and the CDN deletes
@@ -413,7 +447,7 @@ Tests never download the speech model; engines are mocked. To try the real local
 
 Code map: `accounts.rs` (account registry, grants, storage layout and migration, runtimes),
 `app.rs` (server state; `accounts_for_client` is the single authorization point for account data),
-`wa/` (WhatsApp manager, event → storage), `db.rs` (SQLCipher + FTS5), `mcp.rs` (tools),
+`wa/` (WhatsApp manager, event → storage, older history), `db.rs` (SQLCipher + FTS5), `mcp.rs` (tools),
 `transcribe/` (voice notes: Ogg/Opus, Google and whisper.cpp engines, model download, worker),
 `readsync.rs` (read state from the owner's other devices), `schedule.rs` (scheduled messages),
 `oauth.rs`, `admin.rs`, `policy.rs` (send policy, two-step sends, approvals, rate limits, audit,
