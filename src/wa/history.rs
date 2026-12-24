@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::store::{DevicePropsOverride, device::default_history_sync_config};
+use whatsapp_rust::{ClientProfile, WebSubPlatform};
 
 use super::{ConnState, Inner, Wa, recovery};
 use crate::config::HistoryConfig;
@@ -26,23 +27,47 @@ use crate::db;
 use crate::db::history::{Anchor, HistoryPull, PullPage, PullRequest, QueueOutcome, Remaining};
 
 /// The registration fields that ask for the full history, or `None` to keep
-/// the library's default (recent history only). The four fields go together:
-/// they are what WhatsApp for Windows sends, apart from the number of days.
+/// the library's default (recent history only). With `windows_identity` they
+/// are what WhatsApp for Windows sends, apart from the limits; without it only
+/// the request is added to the identity the library has by default.
 pub fn device_props(cfg: &HistoryConfig) -> Option<DevicePropsOverride> {
     if !cfg.full_sync {
         return None;
     }
     let mut sync = default_history_sync_config();
     sync.full_sync_days_limit = (cfg.full_sync_days > 0).then_some(cfg.full_sync_days);
+    sync.full_sync_size_mb_limit = (cfg.full_sync_size_mb > 0).then_some(cfg.full_sync_size_mb);
     sync.storage_quota_mb = (cfg.storage_quota_mb > 0).then_some(cfg.storage_quota_mb);
     sync.on_demand_ready = Some(true);
     sync.complete_on_demand_ready = Some(true);
-    Some(
-        DevicePropsOverride::new()
-            .with_platform_type(wa::device_props::PlatformType::UWP)
-            .with_require_full_sync(true)
-            .with_history_sync_config(sync),
-    )
+    let props = DevicePropsOverride::new().with_require_full_sync(true).with_history_sync_config(sync);
+    Some(if cfg.windows_identity {
+        props.with_os("Windows").with_platform_type(wa::device_props::PlatformType::UWP)
+    } else {
+        props
+    })
+}
+
+/// Key-value entry: how the linked device introduced itself when it was linked.
+pub(super) const IDENTITY_KEY: &str = "wa_identity";
+const WINDOWS: &str = "windows";
+const BROWSER: &str = "browser";
+
+/// The identity a new link uses: WhatsApp for Windows, matching
+/// [`device_props`], or a browser (the library's default).
+pub(super) fn linking_identity(cfg: &HistoryConfig) -> &'static str {
+    if cfg.full_sync && cfg.windows_identity { WINDOWS } else { BROWSER }
+}
+
+/// The client profile for this session. It is sent at every login, so a linked
+/// device keeps the identity it was linked with (`linked_as`; devices linked
+/// before this was recorded are browsers), whatever the settings say now.
+pub(super) fn client_profile(cfg: &HistoryConfig, paired: bool, linked_as: Option<&str>) -> ClientProfile {
+    let identity = if paired { linked_as.unwrap_or(BROWSER) } else { linking_identity(cfg) };
+    match identity {
+        WINDOWS => ClientProfile::web_with_sub_platform(WebSubPlatform::WIN_HYBRID),
+        _ => ClientProfile::web(),
+    }
 }
 
 /// Which kind of history chunk this is, as far as storing it is concerned.
@@ -83,7 +108,8 @@ pub fn page_of(hs: &wa::HistorySync) -> PullPage {
             Some(End::COMPLETE_ON_DEMAND_SYNC_WITH_MORE_MSG_ON_PRIMARY_BUT_NO_ACCESS) => {
                 page.remaining = Remaining::NoAccess
             }
-            _ => {}
+            Some(_) => page.remaining = Remaining::More,
+            None => {}
         }
         for m in &conv.messages {
             let Some(w) = m.message.as_option() else { continue };
@@ -246,7 +272,7 @@ impl Inner {
     /// are stored.
     async fn request_history(&self, req: &PullRequest) -> Result<PullPage> {
         let client = self.connected_client()?;
-        let chat: Jid = req.wire_chat.parse().map_err(|e| anyhow!("invalid chat JID {}: {e:?}", req.wire_chat))?;
+        let chat: Jid = req.address.parse().map_err(|e| anyhow!("invalid chat JID {}: {e:?}", req.address))?;
         let session = client.generate_message_id();
         // Registered first: the answer may overtake the end of the send.
         let answer = self.expect_history(session.as_str().to_string());
@@ -280,16 +306,35 @@ mod tests {
         assert_eq!(p.require_full_sync, Some(true));
         assert_eq!(p.platform_type, Some(wa::device_props::PlatformType::UWP));
         let sync = p.history_sync_config.unwrap();
-        assert_eq!((sync.full_sync_days_limit, sync.storage_quota_mb), (Some(3650), Some(10_240)));
+        assert_eq!((sync.full_sync_days_limit, sync.full_sync_size_mb_limit, sync.storage_quota_mb), (Some(3650), Some(10_240), Some(10_240)));
         assert_eq!((sync.on_demand_ready, sync.complete_on_demand_ready), (Some(true), Some(true)));
         assert_eq!(sync.support_group_history, Some(true), "the library's other defaults are kept");
 
         cfg.full_sync_days = 0;
+        cfg.full_sync_size_mb = 0;
         cfg.storage_quota_mb = 0;
         let sync = device_props(&cfg).unwrap().history_sync_config.unwrap();
-        assert_eq!((sync.full_sync_days_limit, sync.storage_quota_mb), (None, None));
+        assert_eq!((sync.full_sync_days_limit, sync.full_sync_size_mb_limit, sync.storage_quota_mb), (None, None, None));
+        cfg.windows_identity = false;
+        let p = device_props(&cfg).unwrap();
+        assert_eq!((p.require_full_sync, p.platform_type, p.os), (Some(true), None, None));
         cfg.full_sync = false;
         assert!(device_props(&cfg).is_none());
+    }
+
+    #[test]
+    fn a_linked_device_keeps_its_identity() {
+        let mut cfg = HistoryConfig::default();
+        let sub = |cfg: &HistoryConfig, paired, linked_as| client_profile(cfg, paired, linked_as).web_sub_platform;
+        assert_eq!(sub(&cfg, false, None), WebSubPlatform::WIN_HYBRID, "new links match the full-sync request");
+        assert_eq!(sub(&cfg, true, None), WebSubPlatform::WEB_BROWSER, "linked before this was recorded");
+        assert_eq!(sub(&cfg, true, Some(WINDOWS)), WebSubPlatform::WIN_HYBRID);
+        cfg.windows_identity = false;
+        assert_eq!(sub(&cfg, true, Some(WINDOWS)), WebSubPlatform::WIN_HYBRID, "a setting change waits for a new link");
+        assert_eq!(sub(&cfg, false, Some(WINDOWS)), WebSubPlatform::WEB_BROWSER);
+        cfg.windows_identity = true;
+        cfg.full_sync = false;
+        assert_eq!(linking_identity(&cfg), BROWSER);
     }
 
     #[test]

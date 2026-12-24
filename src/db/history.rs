@@ -21,8 +21,10 @@ pub struct Anchor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequest {
     pub chat_jid: String,
-    /// The chat as addressed on the wire (may be a LID).
-    pub wire_chat: String,
+    /// The chat as addressed in this request.
+    pub address: String,
+    /// Whether `address` is the LID its messages used, not the phone number.
+    pub use_lid: bool,
     pub anchor: Anchor,
     /// How far back this chat's history was known when the request was made.
     pub known_oldest: i64,
@@ -31,8 +33,10 @@ pub struct PullRequest {
 /// What the phone says about the messages before an answer's page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Remaining {
-    /// There may be more.
+    /// The phone did not say.
     Unknown,
+    /// The phone has more.
+    More,
     /// The page completes the chat.
     Nothing,
     /// The phone has more but does not give it to linked devices.
@@ -161,16 +165,16 @@ fn finish(conn: &Connection, chat: &str, status: &str, detail: &str) -> Result<(
 /// (least recently served first), so a long chat does not hold up the others.
 pub fn next_history_pull(conn: &Connection, at: i64) -> Result<Option<PullRequest>> {
     loop {
-        type Next = (String, Option<i64>, i64, Option<String>, Option<bool>, Option<i64>);
+        type Next = (String, Option<i64>, i64, Option<String>, Option<bool>, Option<i64>, bool);
         let next: Option<Next> = conn
             .query_row(
-                "SELECT chat_jid, until_ts, attempts, cursor_id, cursor_from_me, cursor_ts FROM history_pulls
+                "SELECT chat_jid, until_ts, attempts, cursor_id, cursor_from_me, cursor_ts, use_lid FROM history_pulls
                  WHERE status = 'queued' AND COALESCE(not_before, 0) <= ?1 ORDER BY updated_at, chat_jid LIMIT 1",
                 params![at],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .optional()?;
-        let Some((chat, until, attempts, cursor_id, cursor_from_me, cursor_ts)) = next else {
+        let Some((chat, until, attempts, cursor_id, cursor_from_me, cursor_ts, lid_worked)) = next else {
             return Ok(None);
         };
         // Access may have changed since the chat was queued.
@@ -200,11 +204,19 @@ pub fn next_history_pull(conn: &Connection, at: i64) -> Result<Option<PullReques
             finish(conn, &chat, "done", "reached the requested date")?;
             continue;
         }
-        // The phone may no longer have the oldest message (deleted there):
-        // after an unanswered request, start from the next one.
+        let attempts = attempts.max(0) as usize;
+        // Phones are reported to ignore requests that address a person by LID
+        // and to answer the phone number, so that goes first (`chat` is the
+        // number whenever it is known). If it stays unanswered, try the LID.
+        let has_lid = wire_chat != chat;
+        let use_lid = has_lid && (lid_worked != (attempts % 2 == 1));
+        // The phone may also no longer have the oldest message (deleted
+        // there): then start from the next one.
         let mut candidates: Vec<Anchor> = cursor.into_iter().chain(stored.into_iter().map(|(a, _)| a)).collect();
-        let anchor = candidates.swap_remove(attempts.max(0) as usize % candidates.len());
-        return Ok(Some(PullRequest { chat_jid: chat, wire_chat, anchor, known_oldest }));
+        let turn = if has_lid { attempts / 2 } else { attempts };
+        let anchor = candidates.swap_remove(turn % candidates.len());
+        let address = if use_lid { wire_chat } else { chat.clone() };
+        return Ok(Some(PullRequest { chat_jid: chat, address, use_lid, anchor, known_oldest }));
     }
 }
 
@@ -230,9 +242,10 @@ pub fn record_history_page(conn: &Connection, req: &PullRequest, page: &PullPage
     let chat = super::canonical_jid(conn, &req.chat_jid)?;
     let chat = chat.as_str();
     conn.execute(
-        "UPDATE history_pulls SET messages = messages + ?2, attempts = 0, not_before = NULL, detail = NULL, updated_at = ?3
+        "UPDATE history_pulls SET messages = messages + ?2, attempts = 0, not_before = NULL, detail = NULL, updated_at = ?3,
+            use_lid = ?4
          WHERE chat_jid = ?1",
-        params![chat, page.stored as i64, now()],
+        params![chat, page.stored as i64, now(), req.use_lid],
     )?;
     // Stopped or excluded while the request was on its way.
     if get_history_pull(conn, chat)?.is_none_or(|p| p.status != "queued") {
@@ -253,8 +266,14 @@ pub fn record_history_page(conn: &Connection, req: &PullRequest, page: &PullPage
         (Remaining::NoAccess, _) => {
             finish(conn, chat, "done", "the phone has older messages but does not give them to linked devices")
         }
+        (Remaining::More, None) => finish(
+            conn,
+            chat,
+            "done",
+            "the phone has older messages but did not send any (it may stop at about three years)",
+        ),
         (Remaining::Nothing, _) | (_, None) => finish(conn, chat, "done", "the phone has no older messages of this chat"),
-        (Remaining::Unknown, Some(_)) => Ok(()),
+        (Remaining::Unknown | Remaining::More, Some(_)) => Ok(()),
     }
 }
 
@@ -262,9 +281,10 @@ pub fn record_history_page(conn: &Connection, req: &PullRequest, page: &PullPage
 pub fn record_history_failure(conn: &Connection, chat: &str, error: &str, max_attempts: u32) -> Result<()> {
     let chat = super::canonical_jid(conn, chat)?;
     let t = now();
+    // Soon once (with the chat's other address, if it has one), then less often.
     conn.execute(
         "UPDATE history_pulls SET attempts = attempts + 1, detail = ?2, updated_at = ?3,
-            not_before = ?3 + min(900 * (attempts + 1), 21600),
+            not_before = ?3 + CASE attempts WHEN 0 THEN 60 ELSE min(900 * attempts, 21600) END,
             status = CASE WHEN attempts + 1 >= ?4 THEN 'failed' ELSE status END
          WHERE chat_jid = ?1 AND status = 'queued'",
         params![chat, error, t, max_attempts],
@@ -323,7 +343,7 @@ mod tests {
             store(c, CHAT, "M6", 6000);
             assert_eq!(queue_history_pull(c, CHAT, None)?, QueueOutcome::Queued { oldest: 5000 });
             let r = next_history_pull(c, now())?.unwrap();
-            assert_eq!((r.anchor.id.as_str(), r.anchor.ts, r.wire_chat.as_str()), ("M5", 5000, CHAT));
+            assert_eq!((r.anchor.id.as_str(), r.anchor.ts, r.address.as_str()), ("M5", 5000, CHAT));
 
             // The page ends in a system message that is not stored: the next
             // request starts there, not at the oldest stored message.
@@ -348,6 +368,11 @@ mod tests {
             let r = next_history_pull(c, now())?.unwrap();
             record_history_page(c, &r, &page(None, 0, Remaining::NoAccess))?;
             assert!(status(c, CHAT).1.contains("does not give them"));
+            // An empty answer that says there is more: the phone's own limit.
+            queue_history_pull(c, CHAT, None)?;
+            let r = next_history_pull(c, now())?.unwrap();
+            record_history_page(c, &r, &page(None, 0, Remaining::More))?;
+            assert!(status(c, CHAT).1.contains("did not send any"));
             Ok(())
         })
         .unwrap();
@@ -436,13 +461,23 @@ mod tests {
             assert_eq!(status(c, group).0, "stopped");
             assert!(list_history_pulls(c, 10)?.is_empty());
 
-            // A LID chat merged into its phone-number chat keeps its pull, and
-            // is still addressed the way its messages were.
+            // A LID chat merged into its phone-number chat keeps its pull. It is
+            // addressed by number first, by LID when that is not answered.
             store(c, "777@lid", "L", 5000);
             queue_history_pull(c, "777@lid", None)?;
             record_lid_mapping(c, "777", "15550001111")?;
             let r = next_history_pull(c, now())?.unwrap();
-            assert_eq!((r.chat_jid.as_str(), r.wire_chat.as_str()), (CHAT, "777@lid"));
+            assert_eq!((r.chat_jid.as_str(), r.address.as_str(), r.use_lid), (CHAT, CHAT, false));
+            record_history_failure(c, CHAT, "no answer", 9)?;
+            let later = now() + 90;
+            let r = next_history_pull(c, later)?.unwrap();
+            assert_eq!((r.chat_jid.as_str(), r.address.as_str(), r.anchor.id.as_str()), (CHAT, "777@lid", "L"));
+            // The address that worked is used for the next page as well.
+            record_history_page(c, &r, &page(Some(("K", 4000)), 1, Remaining::More))?;
+            let r = next_history_pull(c, later)?.unwrap();
+            assert_eq!((r.address.as_str(), r.anchor.id.as_str()), ("777@lid", "K"));
+            record_history_failure(c, CHAT, "no answer", 9)?;
+            assert_eq!(next_history_pull(c, later)?.unwrap().address, CHAT);
 
             // Excluding the chat removes it.
             access::exclude_chat(c, CHAT, None, "test")?;

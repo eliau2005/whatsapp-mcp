@@ -500,6 +500,8 @@ const MIGRATIONS: &[&str] = &[
         cursor_id TEXT,
         cursor_from_me INTEGER,
         cursor_ts INTEGER,
+        -- 1 once the phone answered to the chat's LID instead of its number.
+        use_lid INTEGER NOT NULL DEFAULT 0,
         requests INTEGER NOT NULL DEFAULT 0,
         messages INTEGER NOT NULL DEFAULT 0,
         attempts INTEGER NOT NULL DEFAULT 0,

@@ -100,6 +100,11 @@ pub struct HistoryConfig {
     /// Days of history to ask for with `full_sync` (0 = do not state a number).
     /// The phone decides how much it really sends.
     pub full_sync_days: u32,
+    /// Size limit to ask for with `full_sync` (0 = do not state one).
+    pub full_sync_size_mb: u32,
+    /// With `full_sync`, also introduce a new link as WhatsApp for Windows
+    /// instead of a browser. A linked device keeps the identity it has.
+    pub windows_identity: bool,
     /// Storage quota announced with `full_sync` (0 = none). A hint for the phone.
     pub storage_quota_mb: u32,
     /// Messages per `fetch_history` request to the phone.
@@ -362,6 +367,8 @@ impl Default for HistoryConfig {
         Self {
             full_sync: true,
             full_sync_days: 3650,
+            full_sync_size_mb: 10_240,
+            windows_identity: true,
             storage_quota_mb: 10_240,
             pull_page_size: 50,
             pull_interval_secs: 10,
@@ -804,7 +811,7 @@ mod tests {
         assert!(c.policy.redact_ids && c.policy.redact_phone_numbers && c.policy.require_send_confirmation);
         assert_eq!(c.schedule.timezone, "Asia/Jerusalem");
         assert_eq!(c.whatsapp.read_marker_ttl_days, 30);
-        assert!(c.history.full_sync && c.history.full_sync_days == 3650);
+        assert!(c.history.full_sync && c.history.full_sync_days == 3650 && c.history.windows_identity);
         assert_eq!(c.media.history_media_max_age_days, 90);
         c.validate_for_serve().unwrap();
         assert_eq!(c.transcription.model_sha256, DEFAULT_MODEL_SHA256);

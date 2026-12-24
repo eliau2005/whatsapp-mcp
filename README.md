@@ -209,11 +209,14 @@ mark a stale chat read locally (no receipt is sent). Every receipt is logged und
 log target.
 ### Chat history
 
-**When linking**, the phone sends its history once. How much is up to the phone; the server can only
-ask. With `history.full_sync` (on by default) it registers the way WhatsApp for Windows does and asks
-for `history.full_sync_days` (3650) days; without it the phone sends roughly the last three months.
-WhatsApp for Windows itself asks for 365 days, so treat anything beyond a year as an attempt. If
-linking fails or brings less than expected, set `full_sync_days` to `1095` or `365` and link again.
+**When linking**, the phone sends its history once, in parts over several minutes; keep WhatsApp open
+on the phone and do not restart the server meanwhile, because parts that are lost are not sent again.
+How much is up to the phone; the server can only ask. With `history.full_sync` (on by default) it
+links the way WhatsApp for Windows does and asks for `history.full_sync_days` (3650) days; without it
+the phone sends roughly the last three months. WhatsApp for Windows itself asks for 365 days; other
+projects that ask for 3650 report about three years, and in one case everything the phone had. If
+linking fails, set `windows_identity = false`; if it brings less than expected, set `full_sync_days` to
+`1095` or `365`. Then link again.
 
 The request is part of the registration, so **a device that is already linked has to be linked
 again** for a change to take effect: take a backup, then *Unlink device* and *Show QR code* in the
@@ -229,8 +232,11 @@ gets it from the phone), and old voice notes are not transcribed automatically (
 `history.pull_page_size` (50) at a time, and repeats until the phone has no more, refuses, or `until`
 is reached. At most one request goes out every `history.pull_interval_secs` (10 s) and
 `history.pull_daily_cap` (1000) per 24 h; a longer chat continues the next day and after a restart. It
-needs one stored message to start from, and the phone must be online. WhatsApp's own apps limit this
-kind of request to about three years by default; whether the phone enforces that is not documented.
+needs one stored message to start from, and the phone must be online. Expect it to fill gaps rather than
+to go much deeper than linking did: WhatsApp's own default limit for these requests is about three
+years, and phones are reported to answer without messages beyond what the full sync covered. A person's
+chat is addressed by phone number first and by LID if that stays unanswered (phones are reported to
+ignore the LID).
 Requests go to your own phone only.
 
 ### Media recovery

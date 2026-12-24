@@ -56,9 +56,13 @@ read_marker_ttl_days = 30
 # asked while linking: after changing it, unlink and link the phone again.
 full_sync = true
 # Days to ask for (0 = no number). The phone decides what it sends: WhatsApp for
-# Windows asks for 365, and a phone may ignore anything above its own limit. If
-# linking fails or brings less than before, try 1095 or 365.
+# Windows asks for 365, and other projects report about three years when asking
+# for 3650. If linking fails or brings less than before, try 1095 or 365.
 full_sync_days = 3650
+full_sync_size_mb = 10240          # size limit to ask for (0 = none)
+# Introduce a new link as WhatsApp for Windows, matching the request above. If
+# linking fails, try false. An already linked device keeps its identity.
+windows_identity = true
 storage_quota_mb = 10240           # announced to the phone as a hint (0 = none)
 # fetch_history: older messages of one chat, requested from the phone page by page.
 pull_page_size = 50                # messages per request (what WhatsApp Web uses)

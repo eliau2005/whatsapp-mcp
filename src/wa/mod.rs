@@ -978,6 +978,14 @@ impl Inner {
             };
             let client = bot.client();
             let paired = client.pn().is_some();
+            let linked_as = match self.db.call(|c| db::kv_get(c, history::IDENTITY_KEY)).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot read how this device was linked");
+                    None
+                }
+            };
+            client.set_client_profile(history::client_profile(&self.cfg.history, paired, linked_as.as_deref())).await;
 
             if !paired && pending_pair.is_none() {
                 drop(bot);
@@ -1517,6 +1525,8 @@ impl Inner {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .pause_until(db::now() + PULL_PAUSE_AFTER_LINKING_SECS);
+                let identity = history::linking_identity(&self.cfg.history);
+                self.db.call(move |c| db::kv_set(c, history::IDENTITY_KEY, identity)).await?;
                 self.update(|s| {
                     s.state = ConnState::Connecting;
                     s.phone = Some(p.id.user.to_string());
