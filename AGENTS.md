@@ -12,6 +12,7 @@ before any commit. Tests run offline: WhatsApp is never contacted in tests.
 | `src/mcp.rs` | All MCP tools (rmcp `#[tool_router]`). |
 | `src/db.rs` | SQLCipher schema (`MIGRATIONS`) and all SQL. FTS5 index `messages_fts` over messages. |
 | `src/wa/mod.rs` | WhatsApp client supervision, event handling (`process_event`), storage of incoming/history messages, sending, media download. |
+| `src/wa/history.rs` | Chat history requested from the phone: the full-sync request sent while linking, and the worker that pages back through older messages (`fetch_history`); its queue is in `src/db/history.rs`. |
 | `src/wa/convert.rs` | Protobuf message -> stored form. |
 | `src/policy.rs` | **The only send path**: chat access, known-recipient/approval, rate limits, audit; two-step sends (`prepare` / `confirm`). |
 | `src/access.rs` | **Who sees what**: per-group levels (none/read/read_write), excluded chats (drop at ingest, purge), the read/write checks. |

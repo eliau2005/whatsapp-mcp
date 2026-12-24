@@ -21,6 +21,7 @@ pub struct Config {
     pub whatsapp: WhatsAppConfig,
     pub limits: LimitsConfig,
     pub policy: PolicyConfig,
+    pub history: HistoryConfig,
     pub media: MediaConfig,
     pub webhook: WebhookConfig,
     pub logging: LoggingConfig,
@@ -86,6 +87,31 @@ pub struct WhatsAppConfig {
     /// How long a read reported by the phone for a message not stored yet is
     /// remembered (it is applied when the message arrives).
     pub read_marker_ttl_days: u64,
+}
+
+/// How much chat history is requested from the phone: once when linking, and
+/// afterwards per chat with the `fetch_history` tool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryConfig {
+    /// Ask for the full history when linking instead of the last few months.
+    /// Sent only while linking: an already linked device has to be linked again.
+    pub full_sync: bool,
+    /// Days of history to ask for with `full_sync` (0 = do not state a number).
+    /// The phone decides how much it really sends.
+    pub full_sync_days: u32,
+    /// Storage quota announced with `full_sync` (0 = none). A hint for the phone.
+    pub storage_quota_mb: u32,
+    /// Messages per `fetch_history` request to the phone.
+    pub pull_page_size: u32,
+    /// Minimum seconds between two requests.
+    pub pull_interval_secs: u64,
+    /// Maximum requests per 24 hours (0 = `fetch_history` is off).
+    pub pull_daily_cap: u32,
+    /// How long to wait for the phone's answer to a request.
+    pub pull_timeout_secs: u64,
+    /// Unanswered requests in a row before a chat is given up.
+    pub pull_max_attempts: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +185,9 @@ pub struct MediaConfig {
     pub max_download_bytes: u64,
     /// Also download media referenced by history sync (older media may have expired).
     pub download_history_media: bool,
+    /// Media of history messages older than this many days is not downloaded
+    /// automatically (0 = no limit); `download_media` still fetches it on demand.
+    pub history_media_max_age_days: u32,
     /// Concurrent media downloads.
     pub download_concurrency: usize,
     /// Validity of signed media URLs returned by `download_media`.
@@ -328,6 +357,21 @@ impl Default for WhatsAppConfig {
     }
 }
 
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            full_sync: true,
+            full_sync_days: 3650,
+            storage_quota_mb: 10_240,
+            pull_page_size: 50,
+            pull_interval_secs: 10,
+            pull_daily_cap: 1000,
+            pull_timeout_secs: 60,
+            pull_max_attempts: 4,
+        }
+    }
+}
+
 impl Default for ScheduleConfig {
     fn default() -> Self {
         Self {
@@ -383,6 +427,7 @@ impl Default for MediaConfig {
         Self {
             max_download_bytes: 100 * 1024 * 1024,
             download_history_media: true,
+            history_media_max_age_days: 90,
             download_concurrency: 4,
             signed_url_ttl_secs: 300,
             max_inline_image_bytes: 3_500_000,
@@ -564,6 +609,13 @@ impl Config {
         self.schedule.tz()?;
         if self.schedule.poll_secs == 0 || self.schedule.max_days_ahead == 0 {
             bail!("schedule.poll_secs and schedule.max_days_ahead must be greater than zero");
+        }
+        let h = &self.history;
+        if h.pull_interval_secs == 0 || h.pull_timeout_secs == 0 || h.pull_max_attempts == 0 {
+            bail!("history.pull_interval_secs, pull_timeout_secs and pull_max_attempts must be greater than zero");
+        }
+        if !(1..=500).contains(&h.pull_page_size) {
+            bail!("history.pull_page_size must be between 1 and 500");
         }
         if self.media.recovery_interval_secs == 0 || self.media.recovery_max_attempts == 0 {
             bail!("media.recovery_interval_secs and media.recovery_max_attempts must be greater than zero");
@@ -752,6 +804,8 @@ mod tests {
         assert!(c.policy.redact_ids && c.policy.redact_phone_numbers && c.policy.require_send_confirmation);
         assert_eq!(c.schedule.timezone, "Asia/Jerusalem");
         assert_eq!(c.whatsapp.read_marker_ttl_days, 30);
+        assert!(c.history.full_sync && c.history.full_sync_days == 3650);
+        assert_eq!(c.media.history_media_max_age_days, 90);
         c.validate_for_serve().unwrap();
         assert_eq!(c.transcription.model_sha256, DEFAULT_MODEL_SHA256);
         assert_eq!(c.transcription.model_url, DEFAULT_MODEL_URL);

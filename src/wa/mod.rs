@@ -3,6 +3,7 @@
 //! persistence of every incoming/outgoing message (plus eager media download).
 
 pub mod convert;
+pub mod history;
 pub mod recovery;
 
 use std::collections::HashSet;
@@ -28,6 +29,7 @@ use crate::db::{self, Db, NewMessage};
 use crate::media::MediaStore;
 use crate::webhook::Webhook;
 use convert::Extracted;
+use history::ChunkKind;
 use recovery::{Mode, queue_decision};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +94,9 @@ enum Command {
     Reconnect,
     Unlink(oneshot::Sender<Result<()>>),
 }
+
+/// `fetch_history` waits this long after linking (the initial sync is running).
+const PULL_PAUSE_AFTER_LINKING_SECS: i64 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StopReason {
@@ -159,6 +164,12 @@ struct Inner {
     reupload_limiter: StdMutex<recovery::Limiter>,
     /// Wakes the recovery queue when something was queued.
     recovery_wake: Notify,
+    /// Spacing / daily cap of requests for older history.
+    history_limiter: StdMutex<recovery::Limiter>,
+    /// Wakes the older-history worker when a chat was queued.
+    history_wake: Notify,
+    /// The older-history request waiting for the phone's answer.
+    history_waiter: StdMutex<Option<history::Waiter>>,
     /// Rowids whose media was just stored (voice-note transcription listens).
     media_stored: broadcast::Sender<i64>,
 }
@@ -235,13 +246,15 @@ impl Wa {
         let (media_tx, media_rx) = mpsc::unbounded_channel();
         let (status, _) = watch::channel(WaStatus::default());
         let (interval, cap) = (cfg.media.recovery_interval_secs, cfg.media.recovery_daily_cap);
-        let history = db
+        let (pull_interval, pull_cap) = (cfg.history.pull_interval_secs, cfg.history.pull_daily_cap);
+        let (reuploads, pulls) = db
             .call(|c| {
                 let interrupted = db::reset_interrupted_reuploads(c)?;
                 if interrupted > 0 {
                     tracing::info!(interrupted, "media re-upload requests interrupted by the restart marked failed");
                 }
-                db::reupload_times_since(c, db::now() - 86_400)
+                let since = db::now() - 86_400;
+                Ok((db::reupload_times_since(c, since)?, db::history::history_request_times(c, since)?))
             })
             .await?;
         let inner = Arc::new(Inner {
@@ -262,14 +275,18 @@ impl Wa {
             group_fetch: StdMutex::new(HashSet::new()),
             media_inflight: StdMutex::new(HashSet::new()),
             lid_backfill_running: AtomicBool::new(false),
-            reupload_limiter: StdMutex::new(recovery::Limiter::new(interval, cap, history)),
+            reupload_limiter: StdMutex::new(recovery::Limiter::new(interval, cap, reuploads)),
             recovery_wake: Notify::new(),
+            history_limiter: StdMutex::new(recovery::Limiter::new(pull_interval, pull_cap, pulls)),
+            history_wake: Notify::new(),
+            history_waiter: StdMutex::new(None),
             media_stored: broadcast::channel(256).0,
         });
         tokio::spawn(inner.clone().event_loop(event_rx));
         tokio::spawn(inner.clone().media_worker(media_rx));
         tokio::spawn(inner.clone().housekeeping(shutdown.clone()));
         tokio::spawn(inner.clone().recovery_worker(shutdown.clone()));
+        tokio::spawn(inner.clone().history_worker(shutdown.clone()));
         let supervisor = tokio::spawn(inner.clone().supervise(cmd_rx, stop_rx, shutdown));
         Ok((Self { inner }, supervisor))
     }
@@ -637,6 +654,12 @@ impl Wa {
         self.inner.update(f);
     }
 
+    /// Wait for the answer to a made-up older-history request.
+    #[cfg(test)]
+    pub fn expect_history_for_test(&self, session: &str) -> oneshot::Receiver<db::history::PullPage> {
+        self.inner.expect_history(session.into())
+    }
+
     /// Run the event handler on one event (tests drive read sync through it).
     #[cfg(test)]
     pub async fn handle_event_for_test(&self, event: Event) -> Result<()> {
@@ -916,6 +939,9 @@ impl Inner {
             .with_connect_admission(self.backoff());
         if self.cfg.whatsapp.skip_history_sync {
             builder = builder.skip_history_sync();
+        } else if let Some(props) = history::device_props(&self.cfg.history) {
+            // Part of the registration: only takes effect while linking.
+            builder = builder.with_device_props(props);
         }
         builder
             .build()
@@ -1421,6 +1447,7 @@ impl Inner {
                 // The phone may be reachable again: resume media recovery.
                 self.reupload_limiter.lock().unwrap_or_else(|e| e.into_inner()).resume();
                 self.recovery_wake.notify_one();
+                self.history_wake.notify_one();
             }
             Event::Disconnected(d) => {
                 let reason = format!("{:?}", d.reason);
@@ -1485,6 +1512,11 @@ impl Inner {
             }
             Event::PairSuccess(p) => {
                 tracing::info!(platform = %p.platform, "device paired");
+                // The phone is about to send its history: do not ask for more meanwhile.
+                self.history_limiter
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pause_until(db::now() + PULL_PAUSE_AFTER_LINKING_SECS);
                 self.update(|s| {
                     s.state = ConnState::Connecting;
                     s.phone = Some(p.id.user.to_string());
@@ -1950,20 +1982,22 @@ impl Inner {
 
     async fn store_history(self: &Arc<Self>, event: Arc<Event>) -> Result<()> {
         let own = self.client().and_then(|c| c.pn()).map(|j| j.to_non_ad_string());
-        let download_history = self.cfg.media.download_history_media;
-        let max = self.cfg.media.max_download_bytes;
-        let batch = tokio::task::spawn_blocking(move || -> Option<HistoryBatch> {
+        let rule = MediaRule::from_config(&self.cfg.media, db::now());
+        let batch = tokio::task::spawn_blocking(move || -> Option<(HistoryBatch, Option<_>)> {
             let Event::HistorySync(h) = &*event else { return None };
             let hs = h.get()?;
-            Some(build_history_batch(hs, own.as_deref(), download_history, max))
+            let kind = ChunkKind::of(h.sync_type());
+            let answer = (kind == ChunkKind::OnDemand)
+                .then(|| (h.peer_data_request_session_id().map(str::to_string), history::page_of(hs)));
+            Some((build_history_batch(hs, kind, own.as_deref(), rule), answer))
         })
         .await?;
-        let Some(batch) = batch else {
+        let Some((batch, answer)) = batch else {
             tracing::warn!("history sync chunk could not be decoded");
             return Ok(());
         };
         let n_msgs = batch.messages.len();
-        let pending = self
+        let (stored, pending) = self
             .db
             .call(move |c| {
                 let tx = c.transaction()?;
@@ -1985,11 +2019,12 @@ impl Inner {
                 for c in &batch.contacts {
                     db::upsert_contact(&tx, c)?;
                 }
+                let mut stored = 0usize;
                 let mut pending = Vec::new();
                 for m in &batch.messages {
-                    if let Some(rowid) = db::insert_message(&tx, m)?
-                        && m.media_status.as_deref() == Some("pending")
-                    {
+                    let Some(rowid) = db::insert_message(&tx, m)? else { continue };
+                    stored += 1;
+                    if m.media_status.as_deref() == Some("pending") {
                         pending.push(rowid);
                     }
                 }
@@ -2000,14 +2035,51 @@ impl Inner {
                 }
                 store_history_org(&tx, &batch.org)?;
                 tx.commit()?;
-                Ok(pending)
+                Ok((stored, pending))
             })
             .await?;
-        tracing::info!(messages = n_msgs, media_queued = pending.len(), "history sync chunk stored");
+        tracing::info!(messages = n_msgs, new = stored, media_queued = pending.len(), "history sync chunk stored");
         for r in pending {
             let _ = self.media_tx.send(r);
         }
+        if let Some((session, mut page)) = answer {
+            page.stored = stored;
+            self.history_answered(session.as_deref(), page);
+        }
         Ok(())
+    }
+}
+
+/// Which history media is downloaded right away; the rest is `skipped` and
+/// only fetched on demand.
+#[derive(Debug, Clone, Copy)]
+struct MediaRule {
+    download: bool,
+    max_bytes: u64,
+    /// Media of older messages is skipped (its links have expired anyway).
+    not_before: i64,
+}
+
+impl MediaRule {
+    fn from_config(cfg: &crate::config::MediaConfig, now: i64) -> Self {
+        Self {
+            download: cfg.download_history_media,
+            max_bytes: cfg.max_download_bytes,
+            not_before: match cfg.history_media_max_age_days {
+                0 => 0,
+                days => now - i64::from(days) * 86_400,
+            },
+        }
+    }
+
+    fn status(&self, ts: i64, size: Option<u64>) -> &'static str {
+        if !self.download || ts < self.not_before {
+            "skipped"
+        } else if size.unwrap_or(0) > self.max_bytes {
+            "too_large"
+        } else {
+            "pending"
+        }
     }
 }
 
@@ -2185,9 +2257,9 @@ fn storable_chat(jid: &str) -> bool {
 
 fn build_history_batch(
     hs: &wa::HistorySync,
+    kind: ChunkKind,
     own: Option<&str>,
-    download_media: bool,
-    max_media: u64,
+    media: MediaRule,
 ) -> HistoryBatch {
     let mut b = HistoryBatch::default();
     // Latest name seen per sender on this chunk's messages.
@@ -2254,27 +2326,40 @@ fn build_history_batch(
             c.username = nonempty(&conv.username);
             b.name_hints.push(c);
         }
-        b.chat_meta.push(ChatMeta {
-            jid: chat.clone(),
-            unread: conv.unread_count.map(i64::from),
-            marked_unread: conv.marked_as_unread.unwrap_or(false),
-            archived: conv.archived,
-            last_activity: conv.conversation_timestamp.or(conv.last_msg_timestamp).map(|t| t as i64),
-            last_message_ts: conv.last_msg_timestamp.map(|t| t as i64).or_else(|| {
+        // Older messages say nothing about the chat's current state.
+        if kind != ChunkKind::OnDemand {
+            // The unread count belongs to the chat's latest messages. Only the
+            // first chunk is known to end with those; later ones may hold any
+            // part of the chat, and must not mark old messages unread.
+            let last_message_ts = match kind {
+                ChunkKind::Full => None,
+                _ => conv.last_msg_timestamp.map(|t| t as i64),
+            }
+            .or_else(|| {
+                (kind == ChunkKind::Bootstrap).then_some(())?;
                 conv.messages
                     .iter()
                     .filter_map(|m| m.message.as_option()?.message_timestamp)
                     .max()
                     .map(|t| t as i64)
-            }),
-        });
-        let pinned = conv.pinned.filter(|p| *p > 0).map(|p| normalize_epoch(i64::from(p)));
-        let muted = conv
-            .mute_end_time
-            .filter(|t| *t > 0)
-            .map(|t| mute_until(true, i64::try_from(t).ok()).unwrap_or(-1));
-        if pinned.is_some() || muted.is_some() {
-            b.org.chats.push((chat.clone(), pinned, muted));
+            });
+            let unread_known = kind == ChunkKind::Bootstrap || last_message_ts.is_some();
+            b.chat_meta.push(ChatMeta {
+                jid: chat.clone(),
+                unread: conv.unread_count.map(i64::from).filter(|_| unread_known),
+                marked_unread: unread_known && conv.marked_as_unread.unwrap_or(false),
+                archived: conv.archived,
+                last_activity: conv.conversation_timestamp.or(conv.last_msg_timestamp).map(|t| t as i64),
+                last_message_ts,
+            });
+            let pinned = conv.pinned.filter(|p| *p > 0).map(|p| normalize_epoch(i64::from(p)));
+            let muted = conv
+                .mute_end_time
+                .filter(|t| *t > 0)
+                .map(|t| mute_until(true, i64::try_from(t).ok()).unwrap_or(-1));
+            if pinned.is_some() || muted.is_some() {
+                b.org.chats.push((chat.clone(), pinned, muted));
+            }
         }
         for hm in &conv.messages {
             let Some(w) = hm.message.as_option() else { continue };
@@ -2321,16 +2406,7 @@ fn build_history_batch(
                 c.business_name = Some(biz);
                 b.contacts.push(c);
             }
-            let media_status = content.media.as_ref().map(|md| {
-                if !download_media {
-                    "skipped"
-                } else if md.size.unwrap_or(0) > max_media {
-                    "too_large"
-                } else {
-                    "pending"
-                }
-                .to_string()
-            });
+            let media_status = content.media.as_ref().map(|md| media.status(ts, md.size).to_string());
             b.messages.push(NewMessage {
                 chat_jid: chat.clone(),
                 id,
@@ -2364,6 +2440,8 @@ fn build_history_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MEDIA: MediaRule = MediaRule { download: true, max_bytes: 1000, not_before: 0 };
 
     #[test]
     fn backoff_grows_exponentially_and_caps() {
@@ -2421,7 +2499,7 @@ mod tests {
         });
         conv.messages.push(hm);
         hs.conversations.push(conv);
-        let b = build_history_batch(&hs, Some("1999@s.whatsapp.net"), true, 1000);
+        let b = build_history_batch(&hs, ChunkKind::Bootstrap, Some("1999@s.whatsapp.net"), MEDIA);
         assert_eq!(b.messages.len(), 1);
         assert_eq!(b.messages[0].text.as_deref(), Some("old message"));
         assert_eq!(b.messages[0].sender_jid.as_deref(), Some("15550001111@s.whatsapp.net"));
@@ -2478,7 +2556,7 @@ mod tests {
         group.display_name = Some("Family".into());
         hs.conversations.push(group);
 
-        let b = build_history_batch(&hs, None, false, 0);
+        let b = build_history_batch(&hs, ChunkKind::Bootstrap, None, MEDIA);
         assert!(b.lid_pn.contains(&("4444@lid".into(), "15550002222@s.whatsapp.net".into())));
         assert!(b.lid_pn.contains(&("5555@lid".into(), "15550003333@s.whatsapp.net".into())));
         let dana = b.contacts.iter().find(|c| c.jid == "15550002222@s.whatsapp.net").unwrap();
@@ -2583,7 +2661,7 @@ mod tests {
         let mut hs = wa::HistorySync::default();
         hs.conversations.push(conv);
 
-        let b = build_history_batch(&hs, Some("1999@s.whatsapp.net"), true, 1000);
+        let b = build_history_batch(&hs, ChunkKind::Bootstrap, Some("1999@s.whatsapp.net"), MEDIA);
         assert_eq!(b.messages.len(), 1, "edits, deletions and reactions are not messages");
         assert_eq!(b.org.chats, vec![("15550001111@s.whatsapp.net".to_string(), Some(1_700_000_500), Some(1_800_000_000))]);
         let r: Vec<_> = b.org.reactions.iter().map(|r| (r.from_me, r.emoji.as_str(), r.ts)).collect();
